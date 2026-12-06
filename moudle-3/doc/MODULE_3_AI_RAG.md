@@ -106,11 +106,18 @@ Ví dụ theo SRS BE §4.2, bổ sung `relative_path` để nối snippet với 
 | --- | --- |
 | Tọa độ nguồn | `line_offset` là dòng đầu snippet theo hệ 1-based. Ví dụ dòng thứ 4 trong snippet ở trên là `20 + 4 - 1 = 23`. Chấp nhận dòng lỗi có thể nằm ngoài snippet. |
 | Đường dẫn snippet | `relative_path` là đường dẫn tương đối trong workspace, tùy chọn và có thể `null` khi chưa biết. Trường này là bổ sung. Khi file hoặc dòng không khớp, đánh dấu giới hạn và dùng bằng chứng còn lại. |
-| Trường bắt buộc | `request_id` và `session_id` là UUID v4. `hint_level` là một trong ba giá trị quy định. Phải có nội dung trong `message` hoặc `code_snippet`. |
+| Trường bắt buộc | `request_id` và `session_id` là UUID v4. `hint_level` là một trong ba giá trị quy định. `message` là chuỗi. Nếu UI để trống câu hỏi, Backend gửi `message: ""`. |
 | Giá trị thiếu | Đề xuất chuẩn hóa `language` về `plaintext`, các mảng thiếu về `[]`, và giữ `parsed_error` hoặc `terminal_log` là `null` khi thiếu. `line_offset` là số nguyên từ 1 nếu biết dòng đầu, hoặc `null` nếu chưa biết. Nếu chưa biết dòng đầu, mô tả vị trí tương đối trong snippet. PoC chấp nhận `execution_trace: null`. |
 | Diagnostic và lịch sử | Đề xuất tái sử dụng các trường diagnostic của Contract 1. Mỗi phần tử lịch sử có `role`, `content` và `hint_level` nếu đã biết. BE gửi tối đa năm lượt gần nhất theo thứ tự cũ đến mới. Hai nhóm chốt enum và quy tắc lọc lời giải cũ theo cấp độ. |
 | Danh tính và cờ RAG | Chỉ truy xuất `USER` khi `use_user_docs=true` và có `user_id` từ BE đã xác thực. Thiếu danh tính thì dùng `GLOBAL` nếu có. |
 | Deadline và lỗi | Giữ thứ tự Extension 30 giây, BE 25 giây, LLM tối đa 20 giây. Module 3 đặt deadline tổng nhỏ hơn 25 giây và dành thời gian cho phân tích, RAG, kiểm tra output và trả kết quả. |
+
+#### Tạo request từ log
+
+1. Extension gửi log và câu hỏi nếu người dùng có nhập. Backend kiểm tra và che đường dẫn máy cá nhân, chuỗi kết nối, token hoặc mật khẩu. Giữ nguyên mã lỗi, stack frame liên quan và chuỗi `cause`.
+2. Backend tự đặt `request_id` và `session_id` theo UUID v4, lấy `hint_level` từ UI và dùng mặc định của sản phẩm nếu UI chưa chọn. Nếu câu hỏi trống, gửi `message: ""`.
+3. Backend lưu log đã lọc vào `terminal_log`. Có thể dùng parser hoặc AI để trích `language`, `relative_path` và `parsed_error` gồm `error_category`, `error_type`, `error_message`, `error_line`. Kiểm tra thông tin trích xuất với log và để `null` khi chưa xác định. `code_snippet` và `line_offset` có thể để `null` nếu chỉ có log.
+4. Backend kiểm tra JSON rồi gửi đến `POST /internal/v1/ai/diagnose`. Module 3 dùng cấu hình Spec Kit để Gemini sinh hướng dẫn. Ca Prisma cần giữ cả lỗi pool `45028` và nguyên nhân lồng `45044` về khóa RSA. [Cách tạo request từ log](../README.md)
 
 ### 3.2. Module 3 trả BE — HTTP 200
 
@@ -210,7 +217,7 @@ Sau PoC, hoàn thiện ingest/delete, thêm `USER`, cập nhật tri thức chun
 
 ## 5. Dùng GitHub Spec Kit trong nhóm
 
-Áp dụng đầy đủ chín bước của luồng Spec-Driven Development cho feature PoC. Chạy Constitution một lần ở cấp dự án. Tên lệnh trong chat tùy coding agent, ví dụ `$speckit-specify` trong tích hợp Codex và `/speckit-specify` trong tích hợp GitHub Copilot mặc định. [GitHub Spec Kit Quickstart](https://github.github.com/spec-kit/quickstart) · [Tham chiếu các lệnh](https://github.com/github/spec-kit/blob/main/docs/reference/agentic-sdd.md)
+Áp dụng đầy đủ chín bước của luồng Spec-Driven Development cho feature PoC. Chạy Constitution một lần ở cấp dự án. [GitHub Spec Kit Quickstart](https://github.github.com/spec-kit/quickstart) · [Tham chiếu các lệnh](https://github.com/github/spec-kit/blob/main/docs/reference/agentic-sdd.md)
 
 | Bước | Việc cần làm và kết quả cần có |
 | --- | --- |
@@ -227,70 +234,6 @@ Sau PoC, hoàn thiện ingest/delete, thêm `USER`, cập nhật tri thức chun
 Spec Kit còn có các luồng riêng cho đánh giá ý tưởng, sửa lỗi và cập nhật sản phẩm đang vận hành. Dùng luồng đánh giá khi cân nhắc một hướng như mở rộng sang JavaScript, và luồng sửa lỗi khi một fixture từng đạt bắt đầu thất bại. [Tài liệu Spec Kit](https://github.github.com/spec-kit/)
 
 **Thứ tự bàn giao đề xuất** · Chốt Contract 2 và fixture chung → chạy PoC độc lập → chạy PoC qua BE thật → hoàn thiện luồng tài liệu và quyền truy xuất → mở rộng bộ ca kiểm thử.
-
-### Lệnh và prompt cho PoC Module 3
-
-Mở thư mục `HKDN/moudle-3` trong VS Code. Lệnh `specify init` chạy trong **PowerShell** từ `moudle-3`. Các lệnh bắt đầu bằng `$speckit-` chạy **từng lệnh trong chat Codex**. Feature của nhóm là `specs/001-module-3-diagnose/` bên trong thư mục này.
-
-**0. Init** · Chỉ dùng để khởi tạo lần đầu sau khi chạy [setup](../README.md). Repo HKDN đã có `.specify/` và bộ skill Codex, nên nhóm dùng luôn cấu hình hiện tại.
-
-```powershell
-.\.venv\Scripts\specify.exe init --here --force --integration codex --script py
-```
-
-**1. Constitution** · Đọc [nguyên tắc hiện có](../.specify/memory/constitution.md). Dùng lệnh khi cần tạo hoặc cập nhật nguyên tắc chung.
-
-```text
-$speckit-constitution Cập nhật nguyên tắc cho AI Coding Mentor Module 3 dựa trên SRS và constitution hiện tại. Chốt ranh giới với BE, chẩn đoán dựa trên bằng chứng, hướng dẫn đúng ba cấp, truy xuất đúng phạm vi tài liệu và kiểm thử có thể truy vết. Mọi thay đổi Contract 2 cần hai nhóm thống nhất.
-```
-
-**2. Specify** · Ghi hành vi và tiêu chí nghiệm thu vào `spec.md`.
-
-```text
-$speckit-specify Dùng SPECIFY_FEATURE_DIRECTORY=specs/001-module-3-diagnose để cập nhật đặc tả PoC Module 3. Dùng test-data/requests/index-error.level-2.json làm ca IndexError mẫu. Level 1 đưa câu hỏi gợi mở, Level 2 giải thích nguyên nhân và Level 3 có thể đề xuất bản sửa. Quy định hành vi khi thiếu bằng chứng, khi RAG lỗi và khi quá deadline. Ghi tiêu chí đầu vào, đầu ra và kiểm thử cho từng ca. Ghi rõ các phần Contract 2 còn là giả định.
-```
-
-**3. Clarify** · Bước nên chạy tiếp theo cho repo hiện tại. Dùng JSON của BE khi có.
-
-```text
-$speckit-clarify Đối chiếu spec.md và OpenAPI của feature 001-module-3-diagnose. Tập trung vào relative_path và line_offset, các trường có thể null, cấu trúc history, phạm vi GLOBAL/USER và deadline cùng mã lỗi. Hỏi các điểm cần BE xác nhận và ghi quyết định vào spec.md. Giữ trạng thái chưa xác nhận cho các điểm chỉ đối chiếu được bằng fixture.
-```
-
-**4. Plan** · Thiết kế cách triển khai và cập nhật OpenAPI nháp.
-
-```text
-$speckit-plan Cập nhật kiến trúc bốn tầng của feature 001-module-3-diagnose. Thiết kế FastAPI, use case DiagnoseCode, quy tắc hướng dẫn trong Domain và adapter Python AST, Ollama, ChromaDB. Ghi cách áp deadline và trả lỗi theo Contract 2. Giữ main.py làm luồng PoC đọc test-data/requests/repon.json và ghi output/<request_id>.json. Cập nhật plan, mô hình dữ liệu, OpenAPI và hướng dẫn kiểm thử theo các quyết định đã chốt.
-```
-
-**5. Checklist** · Bước rà yêu cầu trước khi tạo task.
-
-```text
-$speckit-checklist Rà chất lượng yêu cầu Contract 2 của Module 3. Kiểm tra tiêu chí cho ba cấp, lịch sử khi hạ cấp, dữ liệu thiếu, RAG, phạm vi tài liệu và ánh xạ HTTP status với error.code. Giữ riêng các mục cần BE xác nhận trước kiểm thử tích hợp.
-```
-
-**6. Tasks** · Tạo danh sách triển khai theo thứ tự phụ thuộc.
-
-```text
-$speckit-tasks Cập nhật tasks.md của feature 001-module-3-diagnose. Bảo toàn trạng thái task đã hoàn thành. Chia việc theo thứ tự chốt contract, dựng endpoint, phân tích bằng chứng, hướng dẫn ba cấp, xử lý lỗi và deadline, RAG, rồi kiểm thử tích hợp. Gắn mỗi task với yêu cầu, file sẽ sửa và ca kiểm thử tương ứng.
-```
-
-**7. Analyze** · Đọc báo cáo và xử lý phát hiện trước khi triển khai.
-
-```text
-$speckit-analyze Rà spec.md, plan.md, tasks.md, data-model.md và OpenAPI của feature 001-module-3-diagnose. Kiểm tra ngân sách timeout, suggested_code luôn null ở Level 1–2, quy tắc history, phạm vi RAG và cặp HTTP status với error.code. Liệt kê các sai lệch, mức độ và vị trí.
-```
-
-**8. Implement** · Chạy khi đã xử lý các điểm chặn của Analyze. Có thể triển khai theo từng phase.
-
-```text
-$speckit-implement Triển khai PoC Module 3 theo tasks.md của feature 001-module-3-diagnose. Giữ tương thích Contract 2 đã được xác nhận và giữ luồng thử main.py. Chạy kiểm thử ba cấp với fixture, tình huống dữ liệu thiếu, timeout và RAG không khả dụng. Chỉ đánh dấu task hoàn thành khi đã triển khai và kiểm chứng. Ghi rõ những kiểm thử còn chờ model hoặc BE thật.
-```
-
-**9. Converge** · Rà mã nguồn và kết quả kiểm thử sau khi triển khai.
-
-```text
-$speckit-converge Đối chiếu Module 3 với spec.md, plan.md, tasks.md và kết quả kiểm thử. Ghi task bổ sung cho các khoảng trống còn lại. Kiểm tra ba cấp, ánh xạ lỗi và bằng chứng tích hợp với BE.
-```
 
 ## Tài liệu đối chiếu
 

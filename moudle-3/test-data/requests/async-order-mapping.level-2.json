@@ -25,18 +25,18 @@
       {
         "elapsed_ms": 8,
         "requested_order_id": "B-200",
-        "result": {"order_id": "B-200", "status": "pending"}
+        "result": { "order_id": "B-200", "status": "pending" }
       },
       {
         "elapsed_ms": 47,
         "requested_order_id": "A-100",
-        "result": {"order_id": "A-100", "status": "paid", "total": 125000}
+        "result": { "order_id": "A-100", "status": "paid", "total": 125000 }
       }
     ],
     "locals_at_error": {
       "by_order_id": {
-        "A-100": {"order_id": "B-200", "status": "pending"},
-        "B-200": {"order_id": "A-100", "status": "paid", "total": 125000}
+        "A-100": { "order_id": "B-200", "status": "pending" },
+        "B-200": { "order_id": "A-100", "status": "paid", "total": 125000 }
       }
     }
   }

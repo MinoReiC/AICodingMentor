@@ -4,7 +4,7 @@
 
 ## Phase 1 — Nền tảng
 
-- [X] T001 Tạo .venv Python 3.12 và khởi tạo Spec Kit với Codex, dùng template và helper do CLI cài.
+- [X] T001 Tạo .venv Python 3.12 và khởi tạo Spec Kit với template và helper do CLI cài.
 - [X] T002 Viết đặc tả, thiết kế bốn tầng và OpenAPI nháp ở `specs/001-module-3-diagnose/` (FR-P01..06).
 - [ ] T003 Đối chiếu file BE thực tế với `contracts/diagnose.openapi.yaml` và thống nhất CHK105–106 trong `checklists/contract.md` (FR-P01, FR-P05).
 - [ ] T004 Khởi tạo package `app/` và khai báo dependency phục vụ FastAPI, Pydantic, adapter model và RAG trong file cấu hình dự án (FR-P01, FR-P04).

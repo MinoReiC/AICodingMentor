@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StrictBool, model_validator
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_validator
 
 RequestId = Annotated[
     str,
@@ -31,7 +31,7 @@ class DiagnoseRequest(BaseModel):
     hint_level: HintLevel
     user_id: str | None = None
     use_user_docs: StrictBool = True
-    message: str | None = None
+    message: Annotated[str, StringConstraints(strip_whitespace=True)]
     code_snippet: str | None = None
     relative_path: str | None = None
     line_offset: LineNumber | None = None
@@ -41,12 +41,6 @@ class DiagnoseRequest(BaseModel):
     terminal_log: str | None = None
     conversation_history: list[HistoryMessage] = Field(default_factory=list)
     execution_trace: dict | None = None
-
-    @model_validator(mode="after")
-    def require_context(self):
-        if not ((self.message or "").strip() or (self.code_snippet or "").strip()):
-            raise ValueError("Cần có message hoặc code_snippet.")
-        return self
 
 
 class Reference(BaseModel):

@@ -38,7 +38,7 @@ Người học muốn thấy nguồn đã hỗ trợ lời giải để có th�
 
 | ID | Yêu cầu |
 | --- | --- |
-| FR-P01 | Nhận request diagnose theo Contract 2, kiểm tra kiểu, UUID v4, cấp độ và điều kiện ít nhất có `message` hoặc `code_snippet`. |
+| FR-P01 | Nhận request diagnose theo Contract 2, kiểm tra kiểu, UUID v4, cấp độ và `message` là chuỗi có thể rỗng. Khi người dùng chỉ gửi log hoặc code, Backend có thể gửi `message: ""`. |
 | FR-P02 | Đối chiếu vị trí từ đoạn code, lỗi đã chuẩn hóa, diagnostics và log. Quy ước `line_offset` 1-based. Khi không biết đường dẫn hoặc dòng đầu, ghi rõ giới hạn phân tích. |
 | FR-P03 | Gọi Gemini để sinh nội dung cho từng bước của cấp được chọn theo [cấu hình chạy](runtime-policy.json). Rà lỗi cú pháp, lỗi khi chạy và lỗi logic có bằng chứng trong ngữ cảnh; phân biệt lỗi đã thấy với lỗi dự đoán sau khi xử lý lỗi chặn. Kiểm tra số bước, nội dung rỗng, đề xuất code và các giới hạn của Level 1–2. Gộp các bước vào `answer` theo thứ tự cấu hình. |
 | FR-P04 | Truy xuất tài liệu theo phạm vi, chỉ trích nguồn đã dùng, tiếp tục xử lý khi nguồn tri thức không khả dụng. |

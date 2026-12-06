@@ -51,6 +51,8 @@ Kết quả nằm trong `output/<request_id>.json`. Mở lại file này để x
 
 **PowerShell 2** · Từ `moudle-3`, gửi JSON mẫu và lưu phản hồi thành `output/<request_id>.json`.
 
+Nếu người dùng chỉ gửi log, Backend gửi `message: ""` và đưa log vào `terminal_log`. [Các trường cần gửi và ví dụ Prisma](doc/MODULE_3_AI_RAG.md#tạo-request-từ-log)
+
 ```powershell
 $inputFile = ".\test-data\requests\async-order-mapping.level-2.json"
 $body = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $inputFile).Path)
@@ -84,7 +86,32 @@ Ca `asyncio` dùng Level 2 nên `suggested_code` là `null`. Để thử bản s
 
 Cả hai cách dùng cùng tên file theo `request_id`. Nếu chạy lại cùng ca, lần thành công mới nhất sẽ ghi đè file cũ.
 
-## 5. Đọc kết quả và log lỗi Gemini
+## 5. Test bằng log được sao chép
+
+Từ `moudle-3`, sao chép log bằng `Ctrl+C` rồi chạy khối PowerShell dưới đây. `Get-Clipboard` đọc nội dung được sao chép gần nhất. Nếu cần sao chép khối lệnh trước, lưu khối đó vào file `.ps1`, rồi sao chép log và chạy file.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$inputFile = Get-Clipboard -Raw | .\.venv\Scripts\python.exe .\prepare_request.py
+if ($LASTEXITCODE -eq 0) {
+    $outputFile = .\.venv\Scripts\python.exe .\main.py $inputFile
+
+    if ($LASTEXITCODE -eq 0) {
+        $outputFile
+        $result = Get-Content -LiteralPath $outputFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $result.answer
+        $result.suggested_code
+    }
+}
+```
+
+Nếu có câu hỏi, thêm `--message "Vì sao xảy ra lỗi này?"` vào cuối lệnh gọi `prepare_request.py`. Nếu log nằm trong file, chạy `.\.venv\Scripts\python.exe .\prepare_request.py .\error.log`.
+
+JSON đầu vào nằm ở `output/requests/<request_id>.json`. Script giữ log trong `terminal_log`, dùng `message: ""` khi bỏ qua câu hỏi và mặc định Level 3. Dùng `--hint-level "Level 2"` nếu chỉ cần giải thích.
+
+Kết quả Gemini nằm ở `output/<request_id>.json`. Nếu muốn test HTTP, dùng `$inputFile` vừa tạo trong mục 4. Kiểm tra và che token, mật khẩu hoặc chuỗi kết nối trước khi sao chép log.
+
+## 6. Đọc kết quả và log lỗi Gemini
 
 - **Kết quả** · Mở file JSON vừa in ra. Trường `answer` chứa hướng dẫn, `suggested_code` chứa bản sửa nếu có.
 - **`main.py`** · Xem dòng `Lỗi:` trong PowerShell nếu chạy thất bại.

@@ -1,33 +1,22 @@
 {
-  "request_id": "a9e0a859-195c-4565-9092-22137ae99c96",
-  "session_id": "284d0db9-ccaa-4c85-9cfe-806b63018fbf",
+  "request_id": "6a8e4503-3a40-4fd6-9161-7d7b04b5b541",
+  "session_id": "100c83cf-a7e3-45f1-8442-56f5acacb495",
   "user_id": null,
   "use_user_docs": false,
-  "message": "Hãy sửa hàm thống kê. Theo hợp đồng, amount luôn là chuỗi số nguyên theo đơn vị nhỏ nhất. Chỉ cộng và đếm đơn paid. Với ba đơn trong trace, kết quả đúng là total=150 và paid_count=2. Hãy rà cả lỗi khiến hàm dừng lẫn những điểm có thể trả sai kết quả sau khi lỗi đầu tiên được xử lý.",
-  "code_snippet": "def summarize_orders(rows):\n    total = 0\n    for row in rows:\n        if row[\"status\"] == \"paid\":\n            total += row[\"amount\"]\n    return {\"total\": total, \"paid_count\": len(rows)}",
-  "relative_path": "src/orders/report.py",
-  "line_offset": 30,
-  "language": "python",
   "hint_level": "Level 3",
+  "message": "?",
+  "language": "typescript",
+  "relative_path": "dist/news/news.service.js",
+  "line_offset": null,
+  "code_snippet": null,
   "parsed_error": {
     "error_category": "RUNTIME",
-    "error_type": "TypeError",
-    "error_message": "unsupported operand type(s) for +=: 'int' and 'str'",
-    "error_line": 34
+    "error_type": "PrismaClientKnownRequestError",
+    "error_message": "P2039: Database error 45028. Pool failed to retrieve a connection from pool (active=0 idle=0 limit=10).",
+    "error_line": 174
   },
   "raw_diagnostics": [],
-  "terminal_log": "Traceback (most recent call last):\n  File \"src/orders/report.py\", line 34, in summarize_orders\n    total += row[\"amount\"]\nTypeError: unsupported operand type(s) for +=: 'int' and 'str'",
+  "terminal_log": "[Nest] ERROR [ExceptionsHandler] PrismaClientKnownRequestError:\nInvalid `prisma.posts.count()` invocation:\n\nDatabase error. Code: `45028`. Message: `pool failed to retrieve a connection from pool\n  (pool connections: active=0 idle=0 limit=10)`\n    at async NewsService.loadLatestPosts (dist/news/news.service.js:174:23)\n    at async PublicPostCache.remember (dist/news/public-post-cache.js:143:24)\ncode: 'P2039'\nmeta.modelName: 'posts'\nmeta.driverAdapterError: DriverAdapterError: pool failed to retrieve a connection from pool\n    at PrismaMariaDbAdapter.onError (node_modules/@prisma/adapter-mariadb/dist/index.mjs:324:11)\nmeta.driverAdapterError.cause:\n  originalCode: '45028', kind: 'mysql', state: 'HY000'\n  cause: '(conn:8, no: 45044, SQLState: 08S01) RSA public key is not available client side. Either set option `cachingRsaPublicKey` to indicate public key path, or allow public key retrieval with option `allowPublicKeyRetrieval`'\nclientVersion: '7.10.1'",
   "conversation_history": [],
-  "execution_trace": {
-    "function": "summarize_orders",
-    "locals_at_error": {
-      "total": 0,
-      "row": {"status": "paid", "amount": "120"},
-      "rows": [
-        {"status": "paid", "amount": "120"},
-        {"status": "pending", "amount": "80"},
-        {"status": "paid", "amount": "30"}
-      ]
-    }
-  }
+  "execution_trace": null
 }
