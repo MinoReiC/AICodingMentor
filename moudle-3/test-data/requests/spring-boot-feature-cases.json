@@ -1,0 +1,180 @@
+{
+  "suite": "Spring Boot / Module 3 diagnosis cases",
+  "note": "Each cases[].request is one complete Contract 2 body. Send the request objects individually to POST /internal/v1/ai/diagnose. Existing three-level order cases are referenced separately to avoid duplicating them.",
+  "existing_three_level_requests": [
+    "spring-boot-nullpointer.level-1.json",
+    "spring-boot-nullpointer.level-2.json",
+    "spring-boot-nullpointer.level-3.json"
+  ],
+  "cases": [
+    {
+      "case_id": "java-index-out-of-bounds-level-2",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c801",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c802",
+        "hint_level": "Level 2",
+        "use_user_docs": false,
+        "message": "Vì sao endpoint này ném IndexOutOfBoundsException khi index bằng 1? Hãy giải thích bằng chứng và cách xác nhận, không đưa code sửa.",
+        "code_snippet": "@GetMapping(\"/items/{index}\")\npublic String itemAt(@PathVariable int index) {\n    return items.get(index);\n}",
+        "relative_path": "src/main/java/sample/orders/FailureCasesController.java",
+        "language": "java",
+        "parsed_error": {
+          "error_category": "RUNTIME",
+          "error_type": "IndexOutOfBoundsException",
+          "error_message": "Index: 1 Size: 1",
+          "error_line": null
+        },
+        "raw_diagnostics": [],
+        "terminal_log": "java.lang.IndexOutOfBoundsException: Index: 1 Size: 1\n\tat java.base/java.util.ImmutableCollections$List12.get(ImmutableCollections.java:594)\n\tat sample.orders.FailureCasesController.itemAt(FailureCasesController.java:24)",
+        "conversation_history": [],
+        "execution_trace": {
+          "index": 1,
+          "items": ["first"],
+          "items_size": 1
+        }
+      }
+    },
+    {
+      "case_id": "java-arithmetic-level-1",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c803",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c804",
+        "hint_level": "Level 1",
+        "use_user_docs": false,
+        "message": "Chỉ gợi ý dấu hiệu cần kiểm tra khi endpoint tỷ lệ gặp ArithmeticException. Không kết luận nguyên nhân và không đưa code sửa.",
+        "code_snippet": "@GetMapping(\"/ratio\")\npublic int ratio(@RequestParam int successes, @RequestParam int total) {\n    return successes / total;\n}",
+        "relative_path": "src/main/java/sample/orders/FailureCasesController.java",
+        "language": "java",
+        "parsed_error": {
+          "error_category": "RUNTIME",
+          "error_type": "ArithmeticException",
+          "error_message": "/ by zero",
+          "error_line": null
+        },
+        "raw_diagnostics": [],
+        "terminal_log": "java.lang.ArithmeticException: / by zero\n\tat sample.orders.FailureCasesController.ratio(FailureCasesController.java:29)",
+        "conversation_history": [],
+        "execution_trace": {
+          "successes": 1,
+          "total": 0
+        }
+      }
+    },
+    {
+      "case_id": "java-number-format-level-3",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c805",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c806",
+        "hint_level": "Level 3",
+        "use_user_docs": false,
+        "message": "Hãy phân tích NumberFormatException và đề xuất bản sửa tối thiểu để endpoint xử lý chuỗi amount không phải số một cách rõ ràng. Nêu cách kiểm chứng.",
+        "code_snippet": "@PostMapping(\"/amount\")\npublic int parseAmount(@RequestBody AmountRequest request) {\n    return Integer.parseInt(request.amount());\n}",
+        "relative_path": "src/main/java/sample/orders/FailureCasesController.java",
+        "language": "java",
+        "parsed_error": {
+          "error_category": "RUNTIME",
+          "error_type": "NumberFormatException",
+          "error_message": "For input string: \"not-a-number\"",
+          "error_line": null
+        },
+        "raw_diagnostics": [
+          {
+            "message": "Giá trị amount nhận được không phải chuỗi số nguyên hợp lệ.",
+            "severity": "Error",
+            "file": "FailureCasesController.java",
+            "source": "Spring Boot test scenario"
+          }
+        ],
+        "terminal_log": "java.lang.NumberFormatException: For input string: \"not-a-number\"\n\tat java.base/java.lang.NumberFormatException.forInputString(NumberFormatException.java:67)\n\tat sample.orders.FailureCasesController.parseAmount(FailureCasesController.java:34)",
+        "conversation_history": [],
+        "execution_trace": {
+          "amount": "not-a-number",
+          "expected_input": "integer string"
+        }
+      }
+    },
+    {
+      "case_id": "java-paid-count-logic-level-2",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c807",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c808",
+        "hint_level": "Level 2",
+        "use_user_docs": false,
+        "message": "Endpoint không ném exception với dữ liệu này nhưng kết quả paidCount sai yêu cầu chỉ đếm đơn PAID. Giải thích nguyên nhân và cách xác nhận; không viết code sửa.",
+        "code_snippet": "long paidCount = 0;\nfor (Order order : orders) {\n    if (order.status().equals(OrderStatus.PAID)) {\n        paidCount++;\n    }\n}\nreturn new Summary(orders.size(), paidTotal);",
+        "relative_path": "src/main/java/sample/orders/OrderSummaryController.java",
+        "language": "java",
+        "parsed_error": {
+          "error_category": "LOGIC",
+          "error_type": "IncorrectResult",
+          "error_message": "paidCount trả về số lượng mọi đơn thay vì số đơn PAID",
+          "error_line": null
+        },
+        "raw_diagnostics": [],
+        "terminal_log": "WARN test_request_id=5926c6cd-fbcd-375c-9efd-32aea94dbd57 scenario=paid-count-logic expected_paid_count=1 actual_paid_count=2",
+        "conversation_history": [],
+        "execution_trace": {
+          "orders": [
+            {"status": "PENDING", "amount": "80"},
+            {"status": "PAID", "amount": "30"}
+          ],
+          "expected": {"paidCount": 1, "paidTotal": "30"},
+          "actual": {"paidCount": 2, "paidTotal": "30"}
+        }
+      }
+    },
+    {
+      "case_id": "java-message-only-valid-context",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c809",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c810",
+        "hint_level": "Level 1",
+        "use_user_docs": false,
+        "message": "Màn hình báo lỗi khi gửi đơn nhưng chưa có code snippet hay log. Chỉ đưa ra bước đầu tiên cần kiểm tra, nêu rõ chưa đủ bằng chứng.",
+        "language": "plaintext",
+        "raw_diagnostics": [],
+        "conversation_history": [],
+        "execution_trace": null
+      }
+    },
+    {
+      "case_id": "java-level-1-history-must-not-leak-fix",
+      "request": {
+        "request_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c811",
+        "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c812",
+        "hint_level": "Level 1",
+        "use_user_docs": false,
+        "message": "Chỉ gợi ý kiểm tra lỗi null, không nêu nguyên nhân cụ thể hay code sửa.",
+        "code_snippet": "if (order.status().equals(OrderStatus.PAID)) {\n    paidTotal = paidTotal.add(order.amount());\n}",
+        "relative_path": "src/main/java/sample/orders/OrderSummaryController.java",
+        "language": "java",
+        "parsed_error": {
+          "error_category": "RUNTIME",
+          "error_type": "NullPointerException",
+          "error_message": "status is null",
+          "error_line": null
+        },
+        "raw_diagnostics": [],
+        "conversation_history": [
+          {
+            "role": "assistant",
+            "content": "Đã tìm thấy nguyên nhân: status có thể null. Bản sửa: dùng OrderStatus.PAID.equals(order.status()).",
+            "hint_level": "Level 3"
+          }
+        ],
+        "execution_trace": null
+      }
+    }
+  ],
+  "invalid_payload_for_400": {
+    "request_id": "khong-phai-uuid",
+    "session_id": "bb2c3119-7dd9-47ca-9bdb-93da2ec6c813",
+    "hint_level": "Level 7",
+    "message": "Payload này cố ý sai schema để kiểm tra INVALID_PAYLOAD."
+  },
+  "provider_error_notes": [
+    "AI_ENGINE_UNAVAILABLE (502) xảy ra khi Gemini không khả dụng, API key/model/quota không hợp lệ; không phải lỗi do ứng dụng Spring Boot giả lập.",
+    "AI_TIMEOUT (504) cần provider chậm hoặc timeout được mô phỏng; không thể tái hiện ổn định chỉ bằng cách chạy Spring Boot sample.",
+    "References/RAG chưa được triển khai trong nhánh hiện tại; các request đặt use_user_docs=false và kỳ vọng references=[] ở response."
+  ]
+}
