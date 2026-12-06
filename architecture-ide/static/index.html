@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Architecture IDE</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/ide.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">⌘</span> Architecture IDE
+      </div>
+      <form id="import">
+        <label class="sr" for="path">Đường dẫn thư mục dự án</label>
+        <input
+          id="path"
+          placeholder="Dán đường dẫn tuyệt đối tới thư mục dự án"
+          required
+        />
+        <button type="submit">Mở và quét dự án</button>
+      </form>
+      <span id="status" role="status" aria-live="polite">Chờ mở dự án</span>
+    </header>
+    <main>
+      <aside class="files">
+        <h2>Tệp mã nguồn <span id="file-count"></span></h2>
+        <label class="sr" for="search">Tìm tệp</label>
+        <input
+          type="search"
+          id="search"
+          placeholder="Lọc theo đường dẫn"
+          disabled
+        />
+        <nav id="files" aria-label="Tệp mã nguồn"></nav>
+      </aside>
+      <section class="workbench">
+        <div class="graph-head">
+          <div>
+            <h1 id="project">Sơ đồ kiến trúc</h1>
+            <span id="summary">Mở một thư mục local để bắt đầu.</span>
+          </div>
+          <div class="tools" aria-label="Thu phóng sơ đồ">
+            <button id="minus" title="Thu nhỏ" aria-label="Thu nhỏ" disabled>
+              −
+            </button>
+            <button id="plus" title="Phóng to" aria-label="Phóng to" disabled>
+              +
+            </button>
+            <button id="fit" disabled>Vừa màn hình</button>
+          </div>
+        </div>
+        <div class="stage">
+          <canvas
+            id="graph"
+            aria-label="Sơ đồ phụ thuộc mã nguồn. Có thể chọn tệp từ danh sách bên trái."
+          ></canvas>
+          <div id="legend" hidden>
+            <span class="dot imports"></span> Import
+            <span class="dot calls"></span> Gọi hàm
+          </div>
+        </div>
+        <section class="source" aria-label="Mã nguồn">
+          <div class="source-head">
+            <h2 id="source-title">Mã nguồn</h2>
+            <span id="source-detail"></span>
+          </div>
+          <pre id="code">Chọn một tệp để xem mã nguồn và các kết nối.</pre>
+        </section>
+      </section>
+      <aside class="review">
+        <div class="review-head">
+          <h2>Đề xuất kiến trúc</h2>
+          <button id="report" disabled>Tải JSON</button>
+        </div>
+        <div id="findings">
+          <p>Kết quả rà soát sẽ xuất hiện sau khi lập chỉ mục.</p>
+        </div>
+      </aside>
+    </main>
+  </body>
+</html>

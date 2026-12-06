@@ -8,3 +8,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
 [Hướng dẫn chạy Module 3](moudle-3/README.md)
+
+[Chạy Architecture IDE local](architecture-ide/README.md)
