@@ -1,0 +1,25 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.sqlite3
+
+# Node / VS Code Extension
+node_modules/
+module-1/out/
+*.log
+
+# Environment secrets & local runtime data
+.env
+.env.*
+!.env.example
+uploads/*
+!uploads/.gitkeep
+chroma_db/
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
