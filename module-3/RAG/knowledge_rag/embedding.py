@@ -31,11 +31,34 @@ class Embedder:
     def passages(self, texts: list[str], batch_size: int):
         return self._encode([PASSAGE_PREFIX + text for text in texts], batch_size)
 
-    def query(self, text: str):
+    def _clip_query_part(self, text: str, budget: int) -> str:
+        offsets = self.tokenizer(
+            text, add_special_tokens=False, truncation=True, max_length=budget,
+            return_offsets_mapping=True,
+        )["offset_mapping"]
+        return text[:max((end for _, end in offsets), default=0)].rstrip()
+
+    def query(self, text: str, *, code_context: str = ""):
         text = text.strip()
-        if not text:
-            raise ValueError("Query must contain text.")
-        prefixed = QUERY_PREFIX + text
+        code_context = code_context.rstrip()
+        if not text and not code_context:
+            raise ValueError("Query must contain a question or code context.")
+        if code_context:
+            template = QUERY_PREFIX + "Question: {}\nCode:\n{}"
+            # Keep room for both fields, the labels, and retokenization at field boundaries.
+            budget = self.max_tokens - len(
+                self.tokenizer(template.format("", ""), truncation=False)["input_ids"]
+            ) - 8
+            question_budget = min(budget // 2, len(
+                self.tokenizer(
+                    text, add_special_tokens=False, truncation=True, max_length=budget // 2,
+                )["input_ids"]
+            ))
+            question = self._clip_query_part(text, question_budget) if question_budget else ""
+            code = self._clip_query_part(code_context, budget - question_budget)
+            prefixed = template.format(question, code)
+        else:
+            prefixed = QUERY_PREFIX + text
         if len(self.tokenizer(prefixed, truncation=False)["input_ids"]) > self.max_tokens:
             raise ValueError(f"Query exceeds the model limit of {self.max_tokens} tokens.")
         return self._encode([prefixed], 1)

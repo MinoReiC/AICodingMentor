@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,31 @@ if TYPE_CHECKING:
 COLLECTION = "knowledge_chunks"
 GLOBAL_FILTER = {"scope": "global"}
 GLOBAL_USER_ID = "__global__"
+
+
+@dataclass(frozen=True)
+class ProjectScope:
+    """Scope supplied by the caller after checking project access."""
+
+    user_id: str
+    project_id: str
+
+    def __post_init__(self) -> None:
+        for name, value in (("user_id", self.user_id), ("project_id", self.project_id)):
+            if (not isinstance(value, str) or not value or value != value.strip()
+                    or len(value) > 256 or value == GLOBAL_USER_ID
+                    or any(ord(character) < 32 for character in value)):
+                raise ValueError(f"Invalid {name}.")
+
+    @property
+    def metadata(self) -> dict[str, str]:
+        return {"scope": "project", "user_id": self.user_id, "project_id": self.project_id}
+
+    @property
+    def where(self) -> dict:
+        return {"$and": [{key: value} for key, value in self.metadata.items()]}
+
+
 COLLECTION_METADATA = {
     "schema_version": 1,
     "embedding_model": MODEL_NAME,

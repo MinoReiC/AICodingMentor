@@ -41,10 +41,43 @@ Chunk mặc định tối đa 320 token, tính cả prefix và token đặc bi�
 ## Cấu trúc bản ghi và truy xuất
 
 - Chroma `ids` chứa UUID của chunk, `documents` chứa văn bản và `embeddings` chứa vector chuẩn hóa 384 chiều. Metadata giữ `document_id`, `document_title`, `chunk_index` bắt đầu từ 0, `language`, `tags`, `source`, `created_at` và vị trí trong tài liệu nếu có.
-- Kho chung dùng `scope="global"` và `user_id="__global__"`. Sentinel biểu diễn `user_id=null` trong SRS vì Chroma yêu cầu giá trị metadata có kiểu cụ thể khi lọc. CLI truy vấn với `where={"scope": "global"}` và lấy tối đa 5 chunk. [Tài liệu bộ lọc Chroma](https://cookbook.chromadb.dev/core/filters/)
+- Kho chung dùng `scope="global"` và `user_id="__global__"`. Sentinel biểu diễn `user_id=null` trong SRS vì Chroma yêu cầu giá trị metadata có kiểu cụ thể khi lọc. Kho dự án dùng `scope="project"` cùng `user_id` và `project_id`. [Tài liệu bộ lọc Chroma](https://cookbook.chromadb.dev/core/filters/)
 - Dùng `intfloat/multilingual-e5-small` với revision cố định. Tài liệu đi qua prefix `passage: `, câu hỏi qua `query: `. Kết quả in JSON và trả về khoảng cách cosine, giá trị nhỏ hơn tương ứng kết quả gần hơn. Khi AI Engine tích hợp bước truy xuất, có thể tái sử dụng `Embedder.query()` và truyền vector qua `query_embeddings`. Nếu đổi mô hình, tạo collection bằng cách seed vào thư mục DB mới. [Model card multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)
 
-Phạm vi bước này là nhập liệu và truy vấn thử kho chung trên ChromaDB local. Luồng upload kho cá nhân, truy xuất trong API phân tích và reranking thuộc các bước tích hợp AI Engine.
+## Truy xuất theo dự án và ngữ cảnh mã nguồn
+
+Seed tài liệu dự án bằng cả hai ID và một thư mục nguồn riêng. Cùng đường dẫn tài liệu có ID khác nhau giữa kho chung và từng cặp người dùng/dự án.
+
+```powershell
+.\.venv\Scripts\python.exe -m knowledge_rag seed --source-dir ./project-docs --user-id user-1 --project-id project-1
+.\.venv\Scripts\python.exe -m knowledge_rag query "Vì sao xảy ra IndexError?" --user-id user-1 --project-id project-1 --code-context 'items[len(items)]' --top-k 3 --prompt-context
+```
+
+Dùng `--code-file ./sample.py` để đọc đoạn code UTF-8 từ file. Có thể truy xuất chỉ bằng code nếu bỏ câu hỏi. Nếu cả hai đầu vào dài, bộ tạo embedding dành ngân sách token cho cả câu hỏi và code.
+
+Chroma áp dụng bộ lọc chính xác `scope="project" AND user_id AND project_id` trước khi tìm vector gần nhất. Kho chung được truy vấn độc lập. `--top-k` là số chunk tối đa **mỗi kho**, từ 1 đến 5. Kết quả được bỏ trùng theo nội dung và sắp xếp theo khoảng cách cosine. Ngưỡng cosine mặc định là `0.70` khi truy vấn có dự án hoặc code, có thể chỉnh bằng `--min-similarity`. Truy vấn CLI kho chung chỉ có câu hỏi tiếp tục lấy top-k theo thứ hạng.
+
+Trong AI Engine, lấy hai ID từ ngữ cảnh đã được backend xác thực và kiểm tra quyền truy cập dự án trước khi tạo `ProjectScope`. Client CLI dùng ID do người vận hành nhập để chạy local. Các bản ghi cá nhân thiếu `project_id` cần được lập chỉ mục lại với đúng chủ sở hữu và dự án để xuất hiện trong truy vấn đó.
+
+```python
+from knowledge_rag.prompt_context import RAG_SYSTEM_INSTRUCTION, render_context
+from knowledge_rag.retrieval import retrieve
+from knowledge_rag.store import ProjectScope
+
+# collection và embedder được khởi tạo một lần trong AI Engine.
+project = ProjectScope(authenticated_user_id, authorized_project_id)
+hits = retrieve(collection, embedder, question, project=project, code_context=code_context)
+messages = [
+    {"role": "system", "content": system_policy + "\n" + RAG_SYSTEM_INSTRUCTION},
+    {"role": "user", "content": question + "\n\n" + render_context(hits)},
+]
+```
+
+### Dữ liệu tham khảo trong prompt
+
+`render_context()` đặt nội dung và metadata được phép vào khối `<rag_context>`. Hàm escape ký tự có thể đóng/mở thẻ, tạo dấu Markdown hoặc giả lập một số marker vai trò, giới hạn tổng độ dài 12.000 ký tự và giữ thẻ đóng khi cắt nội dung. `--prompt-context` trả phần hướng dẫn đáng tin cậy cho vai trò `system` và phần dữ liệu cho vai trò `user`. Hệ thống gọi LLM giữ nguyên hai vai trò khi truyền dữ liệu.
+
+Delimiters giúp giảm rủi ro prompt injection gián tiếp. Kiểm tra quyền, chính sách công cụ và kiểm duyệt đầu ra vẫn thuộc AI Engine và backend. Bộ truy xuất trả về danh sách rỗng khi không có chunk đạt ngưỡng. Nếu ChromaDB gặp lỗi, tầng điều phối có thể tiếp tục phân tích mà không dùng kết quả RAG. [OWASP LLM Prompt Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
 
 ## Kiểm thử
 
@@ -53,4 +86,4 @@ Phạm vi bước này là nhập liệu và truy vấn thử kho chung trên Ch
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Các bài kiểm thử tạo PDF và DOCX trong lúc chạy, kiểm tra giới hạn token, overlap, thứ tự nội dung, lỗi đầu vào và khả năng khôi phục seed khi ghi gián đoạn. Kiểm thử dùng ChromaDB local và embedding giả lập để chạy offline. Dùng lệnh `seed` và `query` ở trên để kiểm tra với mô hình thật.
+Các bài kiểm thử tạo PDF và DOCX trong lúc chạy, kiểm tra giới hạn token, overlap, thứ tự nội dung, lỗi đầu vào và khả năng khôi phục seed khi ghi gián đoạn. Bộ kiểm thử truy xuất kiểm tra cách ly kho giữa người dùng/dự án, xếp hạng, loại trùng và ký tự cố đóng khối ngữ cảnh. Kiểm thử dùng ChromaDB local và embedding giả lập để chạy offline. Dùng lệnh `seed` và `query` ở trên để kiểm tra với mô hình thật.

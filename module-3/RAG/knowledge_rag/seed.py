@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 from datetime import datetime, timezone
 from itertools import batched
@@ -9,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 from .chunk import split_text
 from .embedding import DIMENSION, Embedder
 from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, extract
-from .store import GLOBAL_FILTER, GLOBAL_USER_ID
+from .store import GLOBAL_FILTER, GLOBAL_USER_ID, ProjectScope
 
 if TYPE_CHECKING:
     from chromadb.api.models.Collection import Collection
@@ -41,11 +42,20 @@ def seed_document(
     batch_size: int,
     write_limit: int,
     language: str,
+    project: ProjectScope | None = None,
 ) -> tuple[int, bool]:
     """Return the stored chunk count and whether this revision needed a write."""
     source = relative.as_posix()
-    document_id = uuid5(NAMESPACE_URL, f"urn:aicodingmentor:knowledge:global:{source}")
-    where = {"$and": [GLOBAL_FILTER, {"document_id": str(document_id)}]}
+    if project is None:
+        owner = {**GLOBAL_FILTER, "user_id": GLOBAL_USER_ID}
+        identity = f"global:{source}"
+        filters = [GLOBAL_FILTER]
+    else:
+        owner = project.metadata
+        identity = "project:" + json.dumps([project.user_id, project.project_id, source])
+        filters = [{key: value} for key, value in owner.items()]
+    document_id = uuid5(NAMESPACE_URL, f"urn:aicodingmentor:knowledge:{identity}")
+    where = {"$and": [*filters, {"document_id": str(document_id)}]}
 
     with path.open("rb") as stream:
         data = stream.read(MAX_FILE_BYTES + 1)
@@ -75,8 +85,7 @@ def seed_document(
             ids.append(str(uuid5(document_id, f"{revision}:{index}")))
             documents.append(text)
             metadata = {
-                **GLOBAL_FILTER,
-                "user_id": GLOBAL_USER_ID,
+                **owner,
                 "document_id": str(document_id),
                 "document_title": document.title,
                 "chunk_index": index,
