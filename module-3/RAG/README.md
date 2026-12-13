@@ -79,11 +79,44 @@ messages = [
 
 Delimiters giúp giảm rủi ro prompt injection gián tiếp. Kiểm tra quyền, chính sách công cụ và kiểm duyệt đầu ra vẫn thuộc AI Engine và backend. Bộ truy xuất trả về danh sách rỗng khi không có chunk đạt ngưỡng. Nếu ChromaDB gặp lỗi, tầng điều phối có thể tiếp tục phân tích mà không dùng kết quả RAG. [OWASP LLM Prompt Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
 
+## API nội bộ nhận tài liệu từ Backend
+
+Khởi động API từ `module-3/RAG` sau khi cài `requirements.txt`. Đặt cùng một token nội bộ trong cấu hình của Backend và Module 3.
+
+```powershell
+$env:RAG_INTERNAL_TOKEN = "<token-noi-bo-cua-nhom>"
+.\.venv\Scripts\python.exe -m uvicorn knowledge_rag.api:create_app --factory --host 127.0.0.1 --port 8001
+```
+
+Backend gọi `POST /internal/v1/documents` với `Authorization: Bearer <token>` và gửi một file cùng các trường `user_id`, `project_id`, `document_id` dạng UUID và `language` (tùy chọn, mặc định `python`). Backend xác thực người dùng, kiểm tra quyền vào dự án và cấp UUID cho mỗi tài liệu. Khi cần gửi lại sau timeout, dùng cùng UUID, file, tên file, ngôn ngữ và phạm vi dự án. UI gửi nhiều file bằng cách để Backend gọi một request cho mỗi file. [FastAPI Forms and Files](https://fastapi.tiangolo.com/tutorial/request-forms-and-files/)
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8001/internal/v1/documents `
+  -H "Authorization: Bearer $env:RAG_INTERNAL_TOKEN" `
+  -F "user_id=user-1" `
+  -F "project_id=project-1" `
+  -F "document_id=66bfdcb8-5af9-4c4f-a558-c4ef233d8a22" `
+  -F "file=@./guide.pdf"
+```
+
+API nhận PDF, DOCX, Markdown và TXT, mỗi file tối đa 20 MiB. DOCX có giới hạn 100 MiB sau giải nén. Phản hồi chỉ báo `indexed` sau khi ghi xong vào ChromaDB.
+
+| HTTP | Ý nghĩa |
+| --- | --- |
+| `201` | Đã lập chỉ mục tài liệu, trả `document_id`, `filename` và `chunk_count`. |
+| `200` | Cùng tài liệu đã được lập chỉ mục, kết quả được tái sử dụng. |
+| `401` | Token nội bộ thiếu hoặc không hợp lệ. |
+| `409` | UUID đã được dùng cho tài liệu khác trong cùng phạm vi. |
+| `413`, `415`, `422` | Payload quá lớn, đuôi file không hỗ trợ, hoặc thông tin/file không hợp lệ. |
+| `503` | Bận hoặc lỗi lập chỉ mục. Backend có thể gửi lại cùng UUID. File gốc đã lưu được giữ để phục hồi sau lỗi. |
+
+File gốc và `metadata.json` nằm trong `data/uploads/<scope_hash>/<document_id>/`. `scope_hash` được tạo từ cặp `user_id` và `project_id`. Tên file gốc lưu trong metadata, còn file trên đĩa dùng tên `original` kèm đuôi. Thư mục upload mặc định bỏ qua nội dung trong Git. ChromaDB tiếp tục dùng `.chroma/` để truy xuất. Đặt `RAG_UPLOAD_DIR` và `RAG_DB_DIR` nếu triển khai với ổ lưu trữ riêng hoặc Docker volume. Có thể đặt `RAG_DEVICE=cpu` hoặc `RAG_OFFLINE=1` sau khi đã tải mô hình vào cache. API hiện lập chỉ mục trong thời gian xử lý request và dùng một worker với ChromaDB local.
+
 ## Kiểm thử
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install pytest
+.\.venv\Scripts\python.exe -m pip install pytest httpx
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Các bài kiểm thử tạo PDF và DOCX trong lúc chạy, kiểm tra giới hạn token, overlap, thứ tự nội dung, lỗi đầu vào và khả năng khôi phục seed khi ghi gián đoạn. Bộ kiểm thử truy xuất kiểm tra cách ly kho giữa người dùng/dự án, xếp hạng, loại trùng và ký tự cố đóng khối ngữ cảnh. Kiểm thử dùng ChromaDB local và embedding giả lập để chạy offline. Dùng lệnh `seed` và `query` ở trên để kiểm tra với mô hình thật.
+Các bài kiểm thử tạo PDF và DOCX trong lúc chạy, kiểm tra giới hạn token, overlap, thứ tự nội dung, lỗi đầu vào và khả năng khôi phục seed khi ghi gián đoạn. Bộ kiểm thử truy xuất kiểm tra cách ly kho giữa người dùng/dự án, xếp hạng, loại trùng và ký tự cố đóng khối ngữ cảnh. Các bài kiểm thử API kiểm tra lưu file gốc, token, giới hạn upload, cách ly dự án và gửi lại sau lỗi. Kiểm thử dùng ChromaDB local và embedding giả lập để chạy offline.

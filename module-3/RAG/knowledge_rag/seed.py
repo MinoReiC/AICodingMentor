@@ -5,11 +5,11 @@ from datetime import datetime, timezone
 from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from .chunk import split_text
 from .embedding import DIMENSION, Embedder
-from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, extract
+from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, Extracted, extract
 from .store import GLOBAL_FILTER, GLOBAL_USER_ID, ProjectScope
 
 if TYPE_CHECKING:
@@ -44,6 +44,31 @@ def seed_document(
     language: str,
     project: ProjectScope | None = None,
 ) -> tuple[int, bool]:
+    with path.open("rb") as stream:
+        data = stream.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("File exceeds 20 MiB.")
+    return index_document(
+        collection, embedder, data, relative, size=size, overlap=overlap,
+        batch_size=batch_size, write_limit=write_limit, language=language, project=project,
+    )
+
+
+def index_document(
+    collection: "Collection",
+    embedder: Embedder,
+    data: bytes,
+    relative: Path,
+    *,
+    size: int,
+    overlap: int,
+    batch_size: int,
+    write_limit: int,
+    language: str,
+    project: ProjectScope | None = None,
+    document_id: UUID | None = None,
+    extracted: Extracted | None = None,
+) -> tuple[int, bool]:
     """Return the stored chunk count and whether this revision needed a write."""
     source = relative.as_posix()
     if project is None:
@@ -54,13 +79,14 @@ def seed_document(
         owner = project.metadata
         identity = "project:" + json.dumps([project.user_id, project.project_id, source])
         filters = [{key: value} for key, value in owner.items()]
-    document_id = uuid5(NAMESPACE_URL, f"urn:aicodingmentor:knowledge:{identity}")
+    if document_id is None:
+        document_id = uuid5(NAMESPACE_URL, f"urn:aicodingmentor:knowledge:{identity}")
+        chunk_namespace = document_id
+    else:
+        # Backend IDs can repeat in different projects. Chroma chunk IDs are collection-wide.
+        chunk_namespace = uuid5(document_id, identity)
     where = {"$and": [*filters, {"document_id": str(document_id)}]}
 
-    with path.open("rb") as stream:
-        data = stream.read(MAX_FILE_BYTES + 1)
-    if len(data) > MAX_FILE_BYTES:
-        raise ValueError("File exceeds 20 MiB.")
     content_hash = hashlib.sha256(data).hexdigest()
     revision = f"{PIPELINE_VERSION}:{content_hash}:{size}:{overlap}:{language}"
 
@@ -72,7 +98,7 @@ def seed_document(
     ):
         return len(old_ids), False
 
-    document = extract(path, data)
+    document = extracted if extracted is not None else extract(relative, data)
     if document.empty_pages:
         LOG.warning("%s: no extractable text on PDF pages %s", source, document.empty_pages)
 
@@ -82,7 +108,7 @@ def seed_document(
     for section in document.sections:
         for text in split_text(section.text, embedder, size, overlap):
             index = len(documents)
-            ids.append(str(uuid5(document_id, f"{revision}:{index}")))
+            ids.append(str(uuid5(chunk_namespace, f"{revision}:{index}")))
             documents.append(text)
             metadata = {
                 **owner,
@@ -92,7 +118,7 @@ def seed_document(
                 "language": language,
                 "tags": [language, category] if language != category else [language],
                 "source": source,
-                "format": path.suffix.lower().lstrip("."),
+                "format": relative.suffix.lower().lstrip("."),
                 "created_at": created_at,
                 "revision": revision,
             }
