@@ -151,6 +151,27 @@ curl.exe -X POST http://127.0.0.1:8001/internal/v1/analyze-code `
 - Kết quả trả `findings`, `evidence`, `data_flow` và `analysis_limits`. `assessment` là `static` khi quy tắc nhận diện được dấu hiệu từ mã, `possible` khi còn giả định, và `corroborated` khi có bằng chứng cùng loại lỗi, file và dòng. `status=partial` chỉ ra giới hạn như code trích đoạn, lời gọi chưa biết tác động hoặc lỗi ở ngoài phạm vi. `syntax_error` giữ lại bằng chứng log để Backend có thể tiếp tục hiển thị.
 - Bộ phân tích hỗ trợ Python, dùng AST và theo dõi gán biến, kiểu/giá trị đơn giản, độ dài dãy và hợp nhất dữ kiện qua `if/else`. Các quy tắc đầu tiên nhận diện chỉ số ngoài giới hạn, chia cho 0 và truy cập thuộc tính trên `None`. Vòng lặp, ngoại lệ, tác dụng phụ của lời gọi và phân tích liên hàm có giới hạn. Endpoint phân tích cục bộ, dùng đường dẫn làm metadata để đối chiếu và xử lý nội dung code mà Backend gửi. Có thể gọi trực tiếp `code_analysis.analyzer.analyze(AnalysisRequest(...))` trong Python.
 
+## Chẩn đoán nguyên nhân với Ollama
+
+`POST /internal/v1/diagnose` nhận cùng JSON và Bearer token với `/internal/v1/analyze-code`. AI Engine chạy AST–Log, truy xuất RAG theo cặp `user_id` và `project_id`, rồi gửi code và bằng chứng đã chuẩn hóa cho Ollama. Nếu không truy xuất được RAG trong 4 giây hoặc kho gặp lỗi, chẩn đoán tiếp tục với AST–Log và trả `rag_status: "unavailable"`.
+
+### Cấu hình local
+
+1. Từ `module-3/RAG`, sao chép `.env.example` sang `.env` và đặt `RAG_INTERNAL_TOKEN` cùng giá trị với Backend. Đặt `LLM_MODEL` bằng tên mô hình cục bộ đã cài, lấy từ `ollama list`. AI Engine tự đọc `.env`; biến môi trường vốn có được ưu tiên.
+2. Khởi động Ollama trên cùng máy với địa chỉ loopback. Đặt `OLLAMA_NO_CLOUD=1` **trong môi trường của tiến trình Ollama** và khởi động lại Ollama để bảo đảm cấu hình local-only. `LLM_PROVIDER` hiện nhận `ollama`. Các key Gemini, Claude và OpenAI trong file mẫu dành cho adapter cloud nếu nhóm triển khai sau. [Ollama local-only](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+3. Chạy API bằng lệnh Uvicorn ở trên. Gửi payload mẫu đã lưu ở bước AST–Log để thử chẩn đoán.
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8001/internal/v1/diagnose `
+  -H "Authorization: Bearer $env:RAG_INTERNAL_TOKEN" `
+  -H "Content-Type: application/json" `
+  --data-binary "@request.json"
+```
+
+Phản hồi có `request_id`, `findings[]`, `analysis_limits`, `rag_status` và `retries`. Mỗi finding có `error_type`, `root_cause`, `finding_status`, `confidence`, `evidence[]`, `target_range` và `required_context`. Trạng thái `corroborated` yêu cầu bằng chứng AST đã đối chiếu trùng loại lỗi và nằm trong khoảng dòng mục tiêu. `suspected` là giả thuyết dưới ngưỡng 0.7. `insufficient_context` trả nguyên nhân `null` và mô tả dữ liệu còn thiếu. Khi không định vị được lỗi trong đoạn trích, `target_range` có thể là `null`.
+
+Adapter Ollama truyền JSON Schema qua `format`. AI Engine kiểm tra lại cấu trúc bằng Pydantic, từ chối ID bằng chứng không hợp lệ, kiểm tra phạm vi dòng và dựng nội dung `evidence[]` từ dữ liệu gốc. Tổng deadline là 22 giây, với tối đa hai lần sinh lại khi đầu ra bị từ chối. Endpoint trả `503 LLM_UNAVAILABLE`, `504 LLM_TIMEOUT` hoặc `502 GUARDRAIL_VIOLATION` tương ứng. Kết quả chẩn đoán được dùng làm đầu vào cho bước sinh hướng dẫn Level 1–3. [Ollama Structured Outputs](https://docs.ollama.com/capabilities/structured-outputs)
+
 ## Kiểm thử
 
 ```powershell

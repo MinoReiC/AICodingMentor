@@ -7,3 +7,5 @@
 5. **Kiểm thử trước khi nối Extension.** Dùng adapter LLM giả lập để kiểm thử đủ ba cấp, sai kiểu, lộ mã, nguồn sai, retry và timeout. Sau đó thử mô hình chạy thực tế với cùng bộ tình huống sư phạm và prompt injection gián tiếp.
 
 Schema trong thư mục `contracts/` mô tả **response thành công** giữa AI Engine và Backend. Mã lỗi và hình dạng response thất bại theo SRS mục 4.5–4.7. Endpoint `/internal/v1/analyze-code` hiện trả chẩn đoán AST–Log để dùng làm đầu vào cho luồng sinh.
+
+Endpoint `/internal/v1/diagnose` tiếp nhận cùng request và dùng Ollama cục bộ để phân loại lỗi, xác định nguyên nhân và trả `findings[]` đã kiểm tra bằng chứng. Kết quả này là đầu vào cho bước sinh `answer` và `suggested_code` theo cấp độ. [Hướng dẫn runtime](../../RAG/README.md#chẩn-đoán-nguyên-nhân-với-ollama)
