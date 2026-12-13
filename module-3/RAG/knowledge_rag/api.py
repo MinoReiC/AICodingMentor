@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from secrets import compare_digest
@@ -13,6 +13,7 @@ from uuid import UUID
 from zipfile import BadZipFile, ZipFile
 
 from docx.opc.exceptions import OpcError
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from filelock import FileLock, Timeout
@@ -20,8 +21,17 @@ from lxml.etree import XMLSyntaxError
 from pydantic import BaseModel
 from pymupdf import FileDataError
 
+from code_analysis.ai_diagnosis import failure, guarded_diagnose
+from code_analysis.ai_response import AiResponse
+from code_analysis.analyzer import analyze
+from code_analysis.diagnosis import diagnose
+from code_analysis.diagnosis_models import DiagnosisResult
+from code_analysis.models import MAX_ANALYSIS_BODY_BYTES, AnalysisRequest, AnalysisResult
+from code_analysis.ollama_runtime import InvalidModelOutput, OllamaRuntime, RuntimeConfigurationError, RuntimeUnavailable
+
 from .embedding import Embedder
 from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, Extracted, extract
+from .retrieval import RetrievedChunk, retrieve
 from .seed import index_document
 from .store import ProjectScope, open_collection
 
@@ -76,10 +86,12 @@ def create_app(
     upload_dir: Path | None = None,
     db_dir: Path | None = None,
     embedder_factory: Callable[[], Embedder] | None = None,
+    diagnosis_runtime: OllamaRuntime | None = None,
 ) -> FastAPI:
+    load_dotenv(BASE / ".env", override=False)
     token = internal_token if internal_token is not None else os.getenv("RAG_INTERNAL_TOKEN", "")
     if not token.strip():
-        raise RuntimeError("Set RAG_INTERNAL_TOKEN before starting the document intake API.")
+        raise RuntimeError("Set RAG_INTERNAL_TOKEN before starting the Module 3 API.")
     upload_dir = (upload_dir or Path(os.getenv("RAG_UPLOAD_DIR", str(BASE / "data" / "uploads")))).resolve()
     db_dir = (db_dir or Path(os.getenv("RAG_DB_DIR", str(BASE / ".chroma")))).resolve()
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -99,7 +111,70 @@ def create_app(
             local_files_only=os.getenv("RAG_OFFLINE") == "1",
         )
 
-    app = FastAPI(title="Module 3 RAG Document Intake", max_body_size=MAX_FILE_BYTES + 64 * 1024)
+    app = FastAPI(title="Module 3 AI Engine", max_body_size=MAX_FILE_BYTES + 64 * 1024)
+
+    @app.post(
+        "/internal/v1/analyze-code", response_model=AnalysisResult,
+        dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
+    )
+    def analyze_code(request: AnalysisRequest) -> AnalysisResult:
+        return analyze(request)
+
+    def project_scope(request: AnalysisRequest) -> ProjectScope:
+        try:
+            return ProjectScope(request.user_id, request.project_id)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    def gather_rag(query: AnalysisRequest, *, project: ProjectScope) -> list[RetrievedChunk]:
+        if not query.user_message.strip() and not query.code_context.content.strip():
+            return []
+        try:
+            if not db_dir.is_dir():
+                raise FileNotFoundError
+            collection, _ = open_collection(db_dir)
+            return retrieve(
+                collection, load_embedder(), query.user_message, project=project,
+                code_context=query.code_context.content, top_k=2,
+            )
+        except Exception as error:
+            LOG.warning("Diagnosis RAG unavailable (%s).", type(error).__name__)
+            raise OSError("Diagnosis RAG unavailable.") from error
+
+    @app.post(
+        "/internal/v1/ai/diagnose", response_model=AiResponse,
+        dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
+        responses={502: {"model": AiResponse}, 503: {"model": AiResponse}, 504: {"model": AiResponse}},
+    )
+    async def diagnose_for_backend(request: AnalysisRequest, response: Response) -> AiResponse:
+        project = project_scope(request)
+        try:
+            runtime = diagnosis_runtime if diagnosis_runtime is not None else OllamaRuntime.from_env()
+        except RuntimeConfigurationError as error:
+            response.status_code = 503
+            return failure(request, "LLM_UNAVAILABLE", str(error))
+        response.status_code, result = await guarded_diagnose(request, runtime, partial(gather_rag, project=project))
+        return result
+
+    @app.post(
+        "/internal/v1/diagnose", response_model=DiagnosisResult,
+        dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
+    )
+    async def diagnose_code(request: AnalysisRequest) -> DiagnosisResult:
+        project = project_scope(request)
+        try:
+            runtime = diagnosis_runtime if diagnosis_runtime is not None else OllamaRuntime.from_env()
+            return await diagnose(request, runtime, partial(gather_rag, project=project))
+        except RuntimeConfigurationError as error:
+            raise HTTPException(503, {"code": "LLM_UNAVAILABLE", "message": str(error)}) from error
+        except RuntimeUnavailable as error:
+            raise HTTPException(503, {"code": "LLM_UNAVAILABLE", "message": "Local Ollama is unavailable."}) from error
+        except TimeoutError as error:
+            raise HTTPException(504, {"code": "LLM_TIMEOUT", "message": "Diagnosis deadline exceeded."}) from error
+        except InvalidModelOutput as error:
+            raise HTTPException(502, {
+                "code": "GUARDRAIL_VIOLATION", "message": "No valid diagnosis was produced.",
+            }) from error
 
     @app.post(
         UPLOAD_ENDPOINT, response_model=IndexedDocument, status_code=201,
