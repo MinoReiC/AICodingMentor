@@ -11,7 +11,8 @@ Cần **Python 3.12** và **Ollama**. Các lệnh dưới đây dùng PowerShell
 ```powershell
 cd module-3/RAG
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\activate
+pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
