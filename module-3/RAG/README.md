@@ -1,0 +1,122 @@
+# Module 3 — Pipeline kho tri thức lập trình
+
+Pipeline Python triển khai bước nhập liệu kho chung của FR-AI-04 trong SRS. CLI duyệt thư mục nguồn, trích xuất văn bản, chia chunk, tạo embedding theo batch và lưu vào collection `knowledge_chunks` của ChromaDB. Lệnh `query` giúp kiểm tra truy xuất bằng một câu hỏi thực tế.
+
+## Chạy trên Windows
+
+Từ thư mục gốc của repository, dùng PowerShell với Python 3.12.
+
+```powershell
+cd module-3/RAG
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m knowledge_rag seed --device cpu
+.\.venv\Scripts\python.exe -m knowledge_rag query "Vì sao truy cập list bị IndexError?" --top-k 3
+```
+
+Lần đầu chạy cần mạng để tải trọng số từ Hugging Face. Các lần sau có thể thêm `--offline` nếu máy đã có cache mô hình. Embedding chạy trên máy thông qua Sentence Transformers. ChromaDB lưu dữ liệu trong `.chroma/` cạnh README này và giữ dữ liệu qua các lần chạy.
+
+Trên macOS/Linux, dùng `python3.12 -m venv .venv` và thay `.\.venv\Scripts\python.exe` bằng `.venv/bin/python` trong các lệnh.
+
+## Nạp tài liệu
+
+Lệnh mặc định nạp 9 tài liệu mẫu trong `corpus/` thuộc bốn nhóm theo SRS gồm Coding Best Practices, Sonar Rules, Design Patterns và Architecture Guidelines. Nội dung mẫu viết bằng tiếng Việt với ví dụ Python. Thêm tài liệu của nhóm vào thư mục chủ đề tương ứng, hoặc chỉ định một thư mục bằng `--source-dir`.
+
+```powershell
+.\.venv\Scripts\python.exe -m knowledge_rag seed --source-dir ./corpus --db-dir ./.chroma --language python --chunk-size 320 --overlap 48 --batch-size 16 --offline
+```
+
+| Đầu vào | Nội dung và vị trí lưu |
+| --- | --- |
+| PDF | Văn bản theo từng trang, với số trang bắt đầu từ 1. Trang trống hoặc trang scan được báo trong log. PDF scan hoàn toàn cần chạy OCR trước. |
+| DOCX | Đoạn văn, bảng và tiêu đề theo thứ tự trong thân tài liệu. Chunk giữ tiêu đề gần nhất khi có. |
+| Markdown, TXT | Văn bản UTF-8. Markdown dùng tiêu đề đầu tiên dạng `# Tên tài liệu` ở dòng đầu. Thêm dòng `[source]: https://...` nếu cần lưu URL tham chiếu. |
+
+CLI nhận file tối đa 20 MiB và bỏ qua các đuôi ngoài danh sách khi duyệt thư mục. File hỏng, PDF có mật khẩu và tài liệu rỗng được báo theo từng file. Seed tiếp tục xử lý các file còn lại và trả mã thoát 1 nếu có lỗi.
+
+Chunk mặc định tối đa 320 token, tính cả prefix và token đặc biệt, với vùng chồng lấn 48 token. Bộ chia ưu tiên ranh giới đoạn hoặc dòng gần giới hạn và giữ thụt lề khi bắt đầu ở một dòng code.
+
+Đường dẫn tương đối trong `--source-dir` xác định ID tài liệu. Dùng một thư mục nguồn thống nhất cho mỗi kho. Chạy lại cùng nội dung và cấu hình giữ nguyên số chunk. Nếu file thay đổi, seed ghi phiên bản mới trước rồi dọn chunk cũ. Nếu quá trình ghi bị gián đoạn, chạy lại cùng lệnh để hoàn tất cập nhật. Một tài liệu có thể xuất hiện với hai phiên bản trong khoảng từ lúc ghi đến lúc dọn. Seed cùng một DB local được khóa theo tiến trình. Việc đổi tên hoặc xóa file nguồn cần dọn bản ghi tương ứng trong ChromaDB, hoặc seed lại vào một thư mục DB mới.
+
+## Cấu trúc bản ghi và truy xuất
+
+- Chroma `ids` chứa UUID của chunk, `documents` chứa văn bản và `embeddings` chứa vector chuẩn hóa 384 chiều. Metadata giữ `document_id`, `document_title`, `chunk_index` bắt đầu từ 0, `language`, `tags`, `source`, `created_at` và vị trí trong tài liệu nếu có.
+- Kho chung dùng `scope="global"` và `user_id="__global__"`. Sentinel biểu diễn `user_id=null` trong SRS vì Chroma yêu cầu giá trị metadata có kiểu cụ thể khi lọc. Kho dự án dùng `scope="project"` cùng `user_id` và `project_id`. [Tài liệu bộ lọc Chroma](https://cookbook.chromadb.dev/core/filters/)
+- Dùng `intfloat/multilingual-e5-small` với revision cố định. Tài liệu đi qua prefix `passage: `, câu hỏi qua `query: `. Kết quả in JSON và trả về khoảng cách cosine, giá trị nhỏ hơn tương ứng kết quả gần hơn. Khi AI Engine tích hợp bước truy xuất, có thể tái sử dụng `Embedder.query()` và truyền vector qua `query_embeddings`. Nếu đổi mô hình, tạo collection bằng cách seed vào thư mục DB mới. [Model card multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)
+
+## Truy xuất theo dự án và ngữ cảnh mã nguồn
+
+Seed tài liệu dự án bằng cả hai ID và một thư mục nguồn riêng. Cùng đường dẫn tài liệu có ID khác nhau giữa kho chung và từng cặp người dùng/dự án.
+
+```powershell
+.\.venv\Scripts\python.exe -m knowledge_rag seed --source-dir ./project-docs --user-id user-1 --project-id project-1
+.\.venv\Scripts\python.exe -m knowledge_rag query "Vì sao xảy ra IndexError?" --user-id user-1 --project-id project-1 --code-context 'items[len(items)]' --top-k 3 --prompt-context
+```
+
+Dùng `--code-file ./sample.py` để đọc đoạn code UTF-8 từ file. Có thể truy xuất chỉ bằng code nếu bỏ câu hỏi. Nếu cả hai đầu vào dài, bộ tạo embedding dành ngân sách token cho cả câu hỏi và code.
+
+Chroma áp dụng bộ lọc chính xác `scope="project" AND user_id AND project_id` trước khi tìm vector gần nhất. Kho chung được truy vấn độc lập. `--top-k` là số chunk tối đa **mỗi kho**, từ 1 đến 5. Kết quả được bỏ trùng theo nội dung và sắp xếp theo khoảng cách cosine. Ngưỡng cosine mặc định là `0.70` khi truy vấn có dự án hoặc code, có thể chỉnh bằng `--min-similarity`. Truy vấn CLI kho chung chỉ có câu hỏi tiếp tục lấy top-k theo thứ hạng.
+
+Trong AI Engine, lấy hai ID từ ngữ cảnh đã được backend xác thực và kiểm tra quyền truy cập dự án trước khi tạo `ProjectScope`. Client CLI dùng ID do người vận hành nhập để chạy local. Các bản ghi cá nhân thiếu `project_id` cần được lập chỉ mục lại với đúng chủ sở hữu và dự án để xuất hiện trong truy vấn đó.
+
+```python
+from knowledge_rag.prompt_context import RAG_SYSTEM_INSTRUCTION, render_context
+from knowledge_rag.retrieval import retrieve
+from knowledge_rag.store import ProjectScope
+
+# collection và embedder được khởi tạo một lần trong AI Engine.
+project = ProjectScope(authenticated_user_id, authorized_project_id)
+hits = retrieve(collection, embedder, question, project=project, code_context=code_context)
+messages = [
+    {"role": "system", "content": system_policy + "\n" + RAG_SYSTEM_INSTRUCTION},
+    {"role": "user", "content": question + "\n\n" + render_context(hits)},
+]
+```
+
+### Dữ liệu tham khảo trong prompt
+
+`render_context()` đặt nội dung và metadata được phép vào khối `<rag_context>`. Hàm escape ký tự có thể đóng/mở thẻ, tạo dấu Markdown hoặc giả lập một số marker vai trò, giới hạn tổng độ dài 12.000 ký tự và giữ thẻ đóng khi cắt nội dung. `--prompt-context` trả phần hướng dẫn đáng tin cậy cho vai trò `system` và phần dữ liệu cho vai trò `user`. Hệ thống gọi LLM giữ nguyên hai vai trò khi truyền dữ liệu.
+
+Delimiters giúp giảm rủi ro prompt injection gián tiếp. Kiểm tra quyền, chính sách công cụ và kiểm duyệt đầu ra vẫn thuộc AI Engine và backend. Bộ truy xuất trả về danh sách rỗng khi không có chunk đạt ngưỡng. Nếu ChromaDB gặp lỗi, tầng điều phối có thể tiếp tục phân tích mà không dùng kết quả RAG. [OWASP LLM Prompt Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/LLM_Prompt_Injection_Prevention_Cheat_Sheet.html)
+
+## API nội bộ nhận tài liệu từ Backend
+
+Khởi động API từ `module-3/RAG` sau khi cài `requirements.txt`. Đặt cùng một token nội bộ trong cấu hình của Backend và Module 3.
+
+```powershell
+$env:RAG_INTERNAL_TOKEN = "<token-noi-bo-cua-nhom>"
+.\.venv\Scripts\python.exe -m uvicorn knowledge_rag.api:create_app --factory --host 127.0.0.1 --port 8001
+```
+
+Backend gọi `POST /internal/v1/documents` với `Authorization: Bearer <token>` và gửi một file cùng các trường `user_id`, `project_id`, `document_id` dạng UUID và `language` (tùy chọn, mặc định `python`). Backend xác thực người dùng, kiểm tra quyền vào dự án và cấp UUID cho mỗi tài liệu. Khi cần gửi lại sau timeout, dùng cùng UUID, file, tên file, ngôn ngữ và phạm vi dự án. UI gửi nhiều file bằng cách để Backend gọi một request cho mỗi file. [FastAPI Forms and Files](https://fastapi.tiangolo.com/tutorial/request-forms-and-files/)
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8001/internal/v1/documents `
+  -H "Authorization: Bearer $env:RAG_INTERNAL_TOKEN" `
+  -F "user_id=user-1" `
+  -F "project_id=project-1" `
+  -F "document_id=66bfdcb8-5af9-4c4f-a558-c4ef233d8a22" `
+  -F "file=@./guide.pdf"
+```
+
+API nhận PDF, DOCX, Markdown và TXT, mỗi file tối đa 20 MiB. DOCX có giới hạn 100 MiB sau giải nén. Phản hồi chỉ báo `indexed` sau khi ghi xong vào ChromaDB.
+
+| HTTP | Ý nghĩa |
+| --- | --- |
+| `201` | Đã lập chỉ mục tài liệu, trả `document_id`, `filename` và `chunk_count`. |
+| `200` | Cùng tài liệu đã được lập chỉ mục, kết quả được tái sử dụng. |
+| `401` | Token nội bộ thiếu hoặc không hợp lệ. |
+| `409` | UUID đã được dùng cho tài liệu khác trong cùng phạm vi. |
+| `413`, `415`, `422` | Payload quá lớn, đuôi file không hỗ trợ, hoặc thông tin/file không hợp lệ. |
+| `503` | Bận hoặc lỗi lập chỉ mục. Backend có thể gửi lại cùng UUID. File gốc đã lưu được giữ để phục hồi sau lỗi. |
+
+File gốc và `metadata.json` nằm trong `data/uploads/<scope_hash>/<document_id>/`. `scope_hash` được tạo từ cặp `user_id` và `project_id`. Tên file gốc lưu trong metadata, còn file trên đĩa dùng tên `original` kèm đuôi. Thư mục upload mặc định bỏ qua nội dung trong Git. ChromaDB tiếp tục dùng `.chroma/` để truy xuất. Đặt `RAG_UPLOAD_DIR` và `RAG_DB_DIR` nếu triển khai với ổ lưu trữ riêng hoặc Docker volume. Có thể đặt `RAG_DEVICE=cpu` hoặc `RAG_OFFLINE=1` sau khi đã tải mô hình vào cache. API hiện lập chỉ mục trong thời gian xử lý request và dùng một worker với ChromaDB local.
+
+## Kiểm thử
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install pytest httpx
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+Các bài kiểm thử tạo PDF và DOCX trong lúc chạy, kiểm tra giới hạn token, overlap, thứ tự nội dung, lỗi đầu vào và khả năng khôi phục seed khi ghi gián đoạn. Bộ kiểm thử truy xuất kiểm tra cách ly kho giữa người dùng/dự án, xếp hạng, loại trùng và ký tự cố đóng khối ngữ cảnh. Các bài kiểm thử API kiểm tra lưu file gốc, token, giới hạn upload, cách ly dự án và gửi lại sau lỗi. Kiểm thử dùng ChromaDB local và embedding giả lập để chạy offline.
