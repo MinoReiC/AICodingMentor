@@ -172,6 +172,23 @@ Phản hồi có `request_id`, `findings[]`, `analysis_limits`, `rag_status` và
 
 Adapter Ollama truyền JSON Schema qua `format`. AI Engine kiểm tra lại cấu trúc bằng Pydantic, từ chối ID bằng chứng không hợp lệ, kiểm tra phạm vi dòng và dựng nội dung `evidence[]` từ dữ liệu gốc. Tổng deadline là 22 giây, với tối đa hai lần sinh lại khi đầu ra bị từ chối. Endpoint trả `503 LLM_UNAVAILABLE`, `504 LLM_TIMEOUT` hoặc `502 GUARDRAIL_VIOLATION` tương ứng. Kết quả chẩn đoán được dùng làm đầu vào cho bước sinh hướng dẫn Level 1–3. [Ollama Structured Outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
+## Phản hồi AI đã kiểm duyệt cho Backend
+
+`POST /internal/v1/ai/diagnose` nhận cùng payload JSON và Bearer token với API AST–Log. API dùng AST–Log, RAG và Ollama để sinh một phản hồi, rồi kiểm tra trước khi trả về. Sử dụng endpoint này trong luồng Backend → AI Engine.
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8001/internal/v1/ai/diagnose `
+  -H "Authorization: Bearer $env:RAG_INTERNAL_TOKEN" `
+  -H "Content-Type: application/json" `
+  --data-binary "@request.json"
+```
+
+Phản hồi theo [JSON Schema Contract 2](../specs/001-ai-output-guardrails/contracts/ai-success-response.schema.json). Mỗi mục `findings[]` có nhóm `error_type` (ví dụ `RUNTIME_ERROR`), mã `error_code` (ví dụ `IndexError`), vị trí, nguyên nhân, trạng thái, mức tin cậy và nhãn bằng chứng. `target_range` ở cấp ngoài là vùng thay thế toàn bộ đoạn code gửi xuống nếu số dòng nhất quán; `error_location` là dòng liên quan của từng finding. `references` được lấy từ metadata của các chunk đã truy xuất và được viện dẫn hợp lệ.
+
+- **Level 1–2** yêu cầu `suggested_code: null`. Guardrail kiểm tra Markdown, code HTML và dấu hiệu mã viết trực tiếp trong `answer`, `root_cause` và `required_context`. Có thể trích một dòng mã gốc dạng inline hoặc trích khối tối đa năm dòng khớp đoạn gốc. Bộ dò mã trong văn bản dùng quy tắc cú pháp, với phạm vi nhận diện hữu hạn.
+- **Level 3** cho phép mã thay thế khi có finding đủ căn cứ và vùng thay thế hợp lệ. Khi chưa đủ căn cứ, API trả hướng kiểm tra và có thể trả `suggested_code: null`.
+- Mỗi request có tối đa **một lần sinh đầu và hai lần retry**, cùng deadline **22 giây**. Phản hồi không qua kiểm duyệt bị loại trước khi gửi sang Backend. Lỗi runtime trả cùng cấu trúc phản hồi với `status: "error"` và `validation.status: "failed"`, dùng `502 GUARDRAIL_VIOLATION`, `503 LLM_UNAVAILABLE` hoặc `504 LLM_TIMEOUT`. Backend có thể ánh xạ lỗi guardrail thành `AI_INVALID_RESPONSE` cho Extension.
+
 ## Kiểm thử
 
 ```powershell

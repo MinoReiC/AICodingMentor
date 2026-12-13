@@ -3,7 +3,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from functools import cache
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from secrets import compare_digest
@@ -21,6 +21,8 @@ from lxml.etree import XMLSyntaxError
 from pydantic import BaseModel
 from pymupdf import FileDataError
 
+from code_analysis.ai_diagnosis import failure, guarded_diagnose
+from code_analysis.ai_response import AiResponse
 from code_analysis.analyzer import analyze
 from code_analysis.diagnosis import diagnose
 from code_analysis.diagnosis_models import DiagnosisResult
@@ -118,34 +120,51 @@ def create_app(
     def analyze_code(request: AnalysisRequest) -> AnalysisResult:
         return analyze(request)
 
+    def project_scope(request: AnalysisRequest) -> ProjectScope:
+        try:
+            return ProjectScope(request.user_id, request.project_id)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    def gather_rag(query: AnalysisRequest, *, project: ProjectScope) -> list[RetrievedChunk]:
+        if not query.user_message.strip() and not query.code_context.content.strip():
+            return []
+        try:
+            if not db_dir.is_dir():
+                raise FileNotFoundError
+            collection, _ = open_collection(db_dir)
+            return retrieve(
+                collection, load_embedder(), query.user_message, project=project,
+                code_context=query.code_context.content, top_k=2,
+            )
+        except Exception as error:
+            LOG.warning("Diagnosis RAG unavailable (%s).", type(error).__name__)
+            raise OSError("Diagnosis RAG unavailable.") from error
+
+    @app.post(
+        "/internal/v1/ai/diagnose", response_model=AiResponse,
+        dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
+        responses={502: {"model": AiResponse}, 503: {"model": AiResponse}, 504: {"model": AiResponse}},
+    )
+    async def diagnose_for_backend(request: AnalysisRequest, response: Response) -> AiResponse:
+        project = project_scope(request)
+        try:
+            runtime = diagnosis_runtime if diagnosis_runtime is not None else OllamaRuntime.from_env()
+        except RuntimeConfigurationError as error:
+            response.status_code = 503
+            return failure(request, "LLM_UNAVAILABLE", str(error))
+        response.status_code, result = await guarded_diagnose(request, runtime, partial(gather_rag, project=project))
+        return result
+
     @app.post(
         "/internal/v1/diagnose", response_model=DiagnosisResult,
         dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
     )
     async def diagnose_code(request: AnalysisRequest) -> DiagnosisResult:
-        try:
-            project = ProjectScope(request.user_id, request.project_id)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
-
-        def gather_rag(query: AnalysisRequest) -> list[RetrievedChunk]:
-            if not query.user_message.strip() and not query.code_context.content.strip():
-                return []
-            try:
-                if not db_dir.is_dir():
-                    raise FileNotFoundError
-                collection, _ = open_collection(db_dir)
-                return retrieve(
-                    collection, load_embedder(), query.user_message, project=project,
-                    code_context=query.code_context.content, top_k=2,
-                )
-            except Exception as error:
-                LOG.warning("Diagnosis RAG unavailable (%s).", type(error).__name__)
-                raise OSError("Diagnosis RAG unavailable.") from error
-
+        project = project_scope(request)
         try:
             runtime = diagnosis_runtime if diagnosis_runtime is not None else OllamaRuntime.from_env()
-            return await diagnose(request, runtime, gather_rag)
+            return await diagnose(request, runtime, partial(gather_rag, project=project))
         except RuntimeConfigurationError as error:
             raise HTTPException(503, {"code": "LLM_UNAVAILABLE", "message": str(error)}) from error
         except RuntimeUnavailable as error:

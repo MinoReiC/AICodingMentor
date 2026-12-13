@@ -5,16 +5,27 @@
   "additionalProperties": false,
   "required": [
     "request_id", "hint_level", "status", "answer", "suggested_code",
-    "references", "confidence", "validation", "error"
+    "findings", "target_range", "required_context", "analysis_limitations",
+    "references", "validation", "error"
   ],
   "properties": {
-    "request_id": {"type": "string", "format": "uuid"},
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 256},
     "hint_level": {"enum": ["Level 1", "Level 2", "Level 3"]},
     "status": {"const": "success"},
     "answer": {"type": "string", "pattern": "\\S"},
     "suggested_code": {
       "oneOf": [{"type": "null"}, {"type": "string", "pattern": "\\S"}]
     },
+    "findings": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {"$ref": "#/$defs/finding"}
+    },
+    "target_range": {
+      "oneOf": [{"type": "null"}, {"$ref": "#/$defs/targetRange"}]
+    },
+    "required_context": {"type": "array", "items": {"type": "string"}},
+    "analysis_limitations": {"type": "array", "items": {"type": "string"}},
     "references": {
       "type": "array",
       "items": {
@@ -28,7 +39,6 @@
         }
       }
     },
-    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     "validation": {
       "type": "object",
       "additionalProperties": false,
@@ -41,5 +51,44 @@
     "error": {"type": "null"}
   },
   "if": {"properties": {"hint_level": {"enum": ["Level 1", "Level 2"]}}},
-  "then": {"properties": {"suggested_code": {"type": "null"}}}
+  "then": {"properties": {"suggested_code": {"type": "null"}}},
+  "$defs": {
+    "line": {"type": "integer", "minimum": 1, "maximum": 10000000},
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative_path", "line"],
+      "properties": {
+        "relative_path": {"type": "string", "minLength": 1},
+        "line": {"$ref": "#/$defs/line"}
+      }
+    },
+    "targetRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative_path", "start_line", "end_line"],
+      "properties": {
+        "relative_path": {"type": "string", "minLength": 1},
+        "start_line": {"$ref": "#/$defs/line"},
+        "end_line": {"$ref": "#/$defs/line"}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error_type", "error_code", "error_location", "root_cause",
+        "finding_status", "confidence", "evidence"
+      ],
+      "properties": {
+        "error_type": {"enum": ["SYNTAX_ERROR", "RUNTIME_ERROR", "LOGIC_ERROR", "UNKNOWN"]},
+        "error_code": {"type": ["string", "null"]},
+        "error_location": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/location"}]},
+        "root_cause": {"type": ["string", "null"]},
+        "finding_status": {"enum": ["CORROBORATED", "SUSPECTED", "INSUFFICIENT_CONTEXT"]},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "evidence": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
 }

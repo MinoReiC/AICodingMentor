@@ -43,8 +43,6 @@ class FindingProposal(BaseModel):
             raise ValueError("A diagnosis requires an error type, a root cause, and evidence.")
         if self.finding_status == "corroborated" and (self.confidence < 0.7 or self.target_range is None):
             raise ValueError("Corroborated findings require confidence >= 0.7 and a target range.")
-        if self.finding_status == "suspected" and self.confidence >= 0.7:
-            raise ValueError("Suspected findings require confidence below 0.7.")
         return self
 
 

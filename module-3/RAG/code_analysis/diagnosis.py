@@ -73,6 +73,7 @@ def _build_context(request: AnalysisRequest, analysis: AnalysisResult, hits: lis
 def _verify(
     proposal: DiagnosisProposal, request: AnalysisRequest, analysis: AnalysisResult,
     evidence: dict[str, DiagnosisEvidence],
+    *, allow_high_suspected: bool = False,
 ) -> list[DiagnosisFinding]:
     context = request.code_context
     content = context.content.replace("\r\n", "\n").replace("\r", "\n")
@@ -86,6 +87,8 @@ def _verify(
 
     findings = []
     for item in proposal.findings:
+        if not allow_high_suspected and item.finding_status == "suspected" and item.confidence >= 0.7:
+            raise InvalidModelOutput("Suspected findings require confidence below 0.7.")
         ids = list(dict.fromkeys(item.evidence))
         if any(key not in evidence for key in ids):
             raise InvalidModelOutput("Unknown evidence ID.")
@@ -113,6 +116,21 @@ def _verify(
     return findings
 
 
+async def prepare_diagnosis(
+    request: AnalysisRequest, gather_rag: Callable[[AnalysisRequest], list[RetrievedChunk]],
+):
+    analysis = await asyncio.to_thread(analyze, request)
+    try:
+        hits = await asyncio.wait_for(asyncio.to_thread(gather_rag, request), RAG_TIMEOUT_SECONDS)
+        rag_status = "used" if hits else "empty"
+    except (OSError, TimeoutError):
+        hits, rag_status = [], "unavailable"
+    evidence, context = _build_context(request, analysis, hits)
+    if rag_status == "used" and not any(item.source == "rag" for item in evidence.values()):
+        rag_status = "empty"
+    return analysis, evidence, context, rag_status
+
+
 async def diagnose(
     request: AnalysisRequest, runtime: OllamaRuntime,
     gather_rag: Callable[[AnalysisRequest], list[RetrievedChunk]],
@@ -120,16 +138,7 @@ async def diagnose(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + DEADLINE_SECONDS
     async with asyncio.timeout_at(deadline):
-        analysis = await asyncio.to_thread(analyze, request)
-        try:
-            hits = await asyncio.wait_for(asyncio.to_thread(gather_rag, request), RAG_TIMEOUT_SECONDS)
-            rag_status = "used" if hits else "empty"
-        except (OSError, TimeoutError):
-            hits, rag_status = [], "unavailable"
-
-        evidence, context = _build_context(request, analysis, hits)
-        if rag_status == "used" and not any(item.source == "rag" for item in evidence.values()):
-            rag_status = "empty"
+        analysis, evidence, context, rag_status = await prepare_diagnosis(request, gather_rag)
         for retries in range(MAX_RETRIES + 1):
             instruction = "" if not retries else (
                 "\nThe previous JSON failed validation. Return a valid schema object using only the "

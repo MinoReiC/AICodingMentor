@@ -1,6 +1,6 @@
 # Kiểm duyệt đầu ra AI Engine
 
-**Trạng thái** Đặc tả chuẩn bị triển khai
+**Trạng thái** Đã triển khai tại `POST /internal/v1/ai/diagnose`
 
 **Phạm vi** Contract 2 giữa Backend và AI Engine, theo SRS mục 4.5–4.7, FR-BE-07, FR-AI-07 đến FR-AI-10 và NFR-AI-01/02/04/07.
 
@@ -15,7 +15,7 @@
 
 ### US-2. Backend nhận đúng contract và chỉ thấy nguồn đã truy xuất
 
-- Phản hồi thành công có `request_id`, `hint_level`, `status`, `answer`, `suggested_code`, `references`, `confidence`, `validation` và `error` theo [JSON Schema](contracts/ai-success-response.schema.json).
+- Phản hồi thành công có `request_id`, `hint_level`, `status`, `answer`, `suggested_code`, `findings`, `target_range`, `required_context`, `analysis_limitations`, `references`, `validation` và `error` theo [JSON Schema đã cập nhật cho Backend](contracts/ai-success-response.schema.json). Mức tin cậy nằm trong từng finding.
 - `request_id` và `hint_level` khớp với request đã xác thực. `validation.retries` ghi số lần sinh lại thực tế, từ 0 đến 2.
 - Khi có RAG, các mục trong `references` được dựng từ metadata của chunk được phép sử dụng trong lần truy xuất hiện tại. Khi không dùng được RAG, `references` là `[]`.
 - Lời giải thích nối chẩn đoán với dấu hiệu cụ thể từ AST, Data Flow, log, diagnostics hoặc tài liệu. Với đoạn trích quá ngắn hoặc lỗi ở file khác, phản hồi diễn đạt mức độ chắc chắn tương ứng.

@@ -50,7 +50,9 @@ class OllamaRuntime:
             base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip(),
         )
 
-    async def generate(self, messages: list[dict[str, str]], timeout: float) -> str:
+    async def generate(
+        self, messages: list[dict[str, str]], timeout: float, *, schema: dict | None = None,
+    ) -> str:
         try:
             async with httpx.AsyncClient(
                 timeout=timeout, trust_env=False, transport=self.transport,
@@ -59,7 +61,7 @@ class OllamaRuntime:
                     self.base_url.rstrip("/") + "/api/chat",
                     json={
                         "model": self.model, "messages": messages, "stream": False,
-                        "format": DiagnosisProposal.model_json_schema(),
+                        "format": schema if schema is not None else DiagnosisProposal.model_json_schema(),
                         "options": {"temperature": 0, "num_predict": 2048},
                     },
                 )
