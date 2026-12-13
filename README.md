@@ -16,13 +16,38 @@ pip install -r requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Mở `.env`, đặt `RAG_INTERNAL_TOKEN` cùng giá trị với Backend và đặt `LLM_MODEL` bằng tên mô hình local trong `ollama list`. Chạy lệnh sao chép khi thiết lập lần đầu.
+Mở `.env` và đặt `RAG_INTERNAL_TOKEN` cùng giá trị với Backend. Điền `LLM_MODEL` theo bước 2.
 
-**2. Chạy Ollama cục bộ** trong terminal riêng. Nếu Ollama đang chạy, khởi động lại dịch vụ với cấu hình này. Dùng `ollama pull TÊN_MODEL` nếu cần tải mô hình vào máy.
+**2. Cài Ollama và lấy `LLM_MODEL`.** Cài Ollama cho Windows, rồi mở PowerShell mới và chạy `ollama --version`. Nếu đang dùng terminal tích hợp, mở lại VS Code để nạp `PATH` mới. [Tải Ollama cho Windows](https://ollama.com/download/windows)
+
+Để chạy Ollama ở chế độ local, thoát Ollama từ khay hệ thống nếu ứng dụng đang chạy, rồi chạy hai lệnh này trong một terminal riêng:
 
 ```powershell
 $env:OLLAMA_NO_CLOUD = '1'
 ollama serve
+```
+
+Giữ terminal trên mở. Trong terminal khác, dùng `ollama ls` để xem mô hình đã tải. Nếu chưa có mô hình, có thể tải bản mẫu sau. [Qwen2.5 Coder 3B](https://ollama.com/library/qwen2.5-coder:3b)
+
+```powershell
+ollama pull qwen2.5-coder:3b
+ollama ls
+```
+
+Chép nguyên tên trong cột `NAME`, gồm cả tag, vào `module-3/RAG/.env`. Nếu dùng mô hình ở ví dụ trên thì cấu hình là:
+
+```dotenv
+LLM_MODEL=qwen2.5-coder:3b
+```
+
+Nếu PowerShell vẫn báo `ollama is not recognized` sau khi cài, kiểm tra thư mục mặc định và thêm nó vào `PATH` của terminal đang mở. [Vị trí cài đặt Ollama](https://docs.ollama.com/windows#troubleshooting)
+
+```powershell
+$ollamaDir = Join-Path $env:LOCALAPPDATA 'Programs\Ollama'
+if (Test-Path (Join-Path $ollamaDir 'ollama.exe')) {
+    $env:Path = "$ollamaDir;$env:Path"
+    ollama --version
+}
 ```
 
 **3. Nạp kho mẫu và mở API** từ `module-3/RAG`. Lần seed đầu có thể tải mô hình embedding từ Hugging Face.
