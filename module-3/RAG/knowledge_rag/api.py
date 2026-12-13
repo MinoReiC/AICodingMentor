@@ -20,6 +20,9 @@ from lxml.etree import XMLSyntaxError
 from pydantic import BaseModel
 from pymupdf import FileDataError
 
+from code_analysis.analyzer import analyze
+from code_analysis.models import MAX_ANALYSIS_BODY_BYTES, AnalysisRequest, AnalysisResult
+
 from .embedding import Embedder
 from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, Extracted, extract
 from .seed import index_document
@@ -79,7 +82,7 @@ def create_app(
 ) -> FastAPI:
     token = internal_token if internal_token is not None else os.getenv("RAG_INTERNAL_TOKEN", "")
     if not token.strip():
-        raise RuntimeError("Set RAG_INTERNAL_TOKEN before starting the document intake API.")
+        raise RuntimeError("Set RAG_INTERNAL_TOKEN before starting the Module 3 API.")
     upload_dir = (upload_dir or Path(os.getenv("RAG_UPLOAD_DIR", str(BASE / "data" / "uploads")))).resolve()
     db_dir = (db_dir or Path(os.getenv("RAG_DB_DIR", str(BASE / ".chroma")))).resolve()
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -99,7 +102,14 @@ def create_app(
             local_files_only=os.getenv("RAG_OFFLINE") == "1",
         )
 
-    app = FastAPI(title="Module 3 RAG Document Intake", max_body_size=MAX_FILE_BYTES + 64 * 1024)
+    app = FastAPI(title="Module 3 AI Engine", max_body_size=MAX_FILE_BYTES + 64 * 1024)
+
+    @app.post(
+        "/internal/v1/analyze-code", response_model=AnalysisResult,
+        dependencies=[Depends(authenticate)], max_body_size=MAX_ANALYSIS_BODY_BYTES,
+    )
+    def analyze_code(request: AnalysisRequest) -> AnalysisResult:
+        return analyze(request)
 
     @app.post(
         UPLOAD_ENDPOINT, response_model=IndexedDocument, status_code=201,

@@ -112,6 +112,45 @@ API nhận PDF, DOCX, Markdown và TXT, mỗi file tối đa 20 MiB. DOCX có gi
 
 File gốc và `metadata.json` nằm trong `data/uploads/<scope_hash>/<document_id>/`. `scope_hash` được tạo từ cặp `user_id` và `project_id`. Tên file gốc lưu trong metadata, còn file trên đĩa dùng tên `original` kèm đuôi. Thư mục upload mặc định bỏ qua nội dung trong Git. ChromaDB tiếp tục dùng `.chroma/` để truy xuất. Đặt `RAG_UPLOAD_DIR` và `RAG_DB_DIR` nếu triển khai với ổ lưu trữ riêng hoặc Docker volume. Có thể đặt `RAG_DEVICE=cpu` hoặc `RAG_OFFLINE=1` sau khi đã tải mô hình vào cache. API hiện lập chỉ mục trong thời gian xử lý request và dùng một worker với ChromaDB local.
 
+## Phân tích mã nguồn Python và log
+
+Backend gọi `POST /internal/v1/analyze-code` trên cùng dịch vụ, với token Bearer nội bộ và payload JSON. Có thể dùng lệnh sau nếu lưu JSON vào `request.json`:
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8001/internal/v1/analyze-code `
+  -H "Authorization: Bearer $env:RAG_INTERNAL_TOKEN" `
+  -H "Content-Type: application/json" `
+  --data-binary "@request.json"
+```
+
+```json
+{
+  "request_id": "request-1",
+  "session_id": "session-1",
+  "user_id": "user-1",
+  "project_id": "project-1",
+  "hint_level": "Level 3",
+  "language": "python",
+  "user_message": "Vì sao list bị IndexError?",
+  "code_context": {
+    "content": "items = [10]\nindex = len(items)\nvalue = items[index]",
+    "relative_path": "src/main.py",
+    "start_line": 21,
+    "end_line": 23
+  },
+  "parsed_error": {"error_type": "IndexError", "message": "list index out of range", "error_line": 23},
+  "raw_diagnostics": [],
+  "terminal_log": null,
+  "execution_trace": null,
+  "conversation_history": []
+}
+```
+
+- `start_line`, `end_line`, `error_line` và `line` đều tính từ 1 trên file gốc, với `end_line` bao gồm dòng cuối. Khi diagnostic gửi `range.start.line` theo quy ước VS Code, API chuyển từ chỉ số bắt đầu ở 0. Nếu `parsed_error` hoặc diagnostic thuộc file khác, truyền kèm `relative_path` hoặc đường dẫn tương ứng.
+- Với traceback dạng văn bản, bộ phân tích lấy frame cuối gắn với exception. `execution_trace` có thể là văn bản hoặc object gồm `error_type`, `message` và `frames` với `relative_path` và `line`. Thông báo lỗi không có vị trí vẫn xuất hiện trong bằng chứng. Một lỗi xuất hiện trong cả `parsed_error` và traceback ở cùng dòng được gộp thành một mục bằng chứng với nhiều nguồn.
+- Kết quả trả `findings`, `evidence`, `data_flow` và `analysis_limits`. `assessment` là `static` khi quy tắc nhận diện được dấu hiệu từ mã, `possible` khi còn giả định, và `corroborated` khi có bằng chứng cùng loại lỗi, file và dòng. `status=partial` chỉ ra giới hạn như code trích đoạn, lời gọi chưa biết tác động hoặc lỗi ở ngoài phạm vi. `syntax_error` giữ lại bằng chứng log để Backend có thể tiếp tục hiển thị.
+- Bộ phân tích hỗ trợ Python, dùng AST và theo dõi gán biến, kiểu/giá trị đơn giản, độ dài dãy và hợp nhất dữ kiện qua `if/else`. Các quy tắc đầu tiên nhận diện chỉ số ngoài giới hạn, chia cho 0 và truy cập thuộc tính trên `None`. Vòng lặp, ngoại lệ, tác dụng phụ của lời gọi và phân tích liên hàm có giới hạn. Endpoint phân tích cục bộ, dùng đường dẫn làm metadata để đối chiếu và xử lý nội dung code mà Backend gửi. Có thể gọi trực tiếp `code_analysis.analyzer.analyze(AnalysisRequest(...))` trong Python.
+
 ## Kiểm thử
 
 ```powershell
