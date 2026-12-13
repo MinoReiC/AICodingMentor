@@ -112,3 +112,80 @@ Test dùng ChromaDB tạm, embedding giả lập và Ollama mô phỏng. Có th�
 | `test_ai_guardrail.py` | Contract Backend, chặn lộ mã ở Level 1–2 và giới hạn hai retry trong deadline 22 giây. |
 
 Để chạy riêng Guardrail, dùng `.\.venv\Scripts\python.exe -m pytest -q tests/test_ai_guardrail.py`.
+
+## Luồng xử lý request từ Backend
+
+Luồng dưới đây áp dụng cho **`POST /internal/v1/ai/diagnose`**, API chính để Backend lấy phản hồi theo cấp độ.
+
+```mermaid
+sequenceDiagram
+    participant BE as Backend
+    participant M3 as Module 3
+    participant DB as ChromaDB
+    participant LLM as Ollama
+    BE->>M3: POST /internal/v1/ai/diagnose + Bearer token
+    M3->>M3: Kiểm tra request, phân tích AST–Log
+    M3->>DB: Tìm chunk theo câu hỏi, code, user và project
+    DB-->>M3: Chunk kho chung và đúng dự án
+    loop Lần sinh đầu và tối đa hai lần retry nếu đầu ra không hợp lệ
+        M3->>LLM: Chính sách cấp độ, bằng chứng, RAG và JSON Schema
+        LLM-->>M3: JSON ứng viên
+        M3->>M3: Kiểm tra schema, bằng chứng, vị trí và Guardrail
+    end
+    M3-->>BE: JSON Contract 2 hoặc phản hồi lỗi
+```
+
+### 1. Backend gửi request
+
+Backend xác thực người dùng, kiểm tra quyền truy cập dự án, rồi gửi Bearer token nội bộ và JSON. Request gồm `request_id`, `user_id`, `project_id`, `language`, `hint_level`, câu hỏi `user_message` và `code_context` chứa đoạn mã, đường dẫn tương đối và khoảng dòng. Gửi thêm `parsed_error`, `raw_diagnostics`, `terminal_log` và `execution_trace` khi có dữ liệu. [Xem payload mẫu](module-3/RAG/README.md#phân-tích-mã-nguồn-python-và-log)
+
+### 2. Module 3 xử lý nội bộ
+
+1. **Xác thực và kiểm tra đầu vào.** `knowledge_rag/api.py` kiểm tra token, kiểu dữ liệu JSON và cặp ID người dùng/dự án. Điểm vào dùng cùng mô hình request với API AST–Log.
+2. **Phân tích mã và đối chiếu log.** `code_analysis/analyzer.py` dựng AST, theo dõi dữ kiện đơn giản qua các phép gán và nhánh `if/else`, rồi liên kết với dấu hiệu từ diagnostics và traceback. Ví dụ đoạn trích bắt đầu ở dòng 21 thì dòng 3 của AST là dòng 23 trong file gốc. Nếu traceback trỏ sang file khác hoặc chưa đủ mã nguồn, kết quả ghi giới hạn phân tích.
+3. **Truy xuất tri thức.** `knowledge_rag/retrieval.py` dùng câu hỏi và code để tạo embedding. ChromaDB tìm tối đa hai chunk cho mỗi kho trong lượt gọi API này, gồm kho chung và kho dự án khớp cả `user_id` lẫn `project_id`. Kết quả được lọc và loại trùng. Kho gặp lỗi hoặc quá 4 giây thì pipeline tiếp tục với AST–Log và ghi `RAG_UNAVAILABLE`.
+4. **Chuẩn bị prompt và gọi Ollama.** `diagnosis.py` đóng gói đoạn code, bằng chứng có ID và chunk tham khảo vào các khối dữ liệu. `ai_diagnosis.py` chọn hướng dẫn system theo `hint_level`. `ollama_runtime.py` gửi prompt và JSON Schema cho Ollama local, nhận bản dự thảo gồm câu trả lời, mã đề xuất và các finding.
+5. **Kiểm duyệt trước khi trả kết quả.** Module 3 kiểm tra cấu trúc JSON, xác nhận ID bằng chứng có trong request và kiểm tra vị trí có nằm trong đoạn code gửi xuống. `guardrail.py` yêu cầu `suggested_code: null` ở Level 1–2 và rà nội dung có thể làm lộ mã sửa trong câu trả lời, nguyên nhân và ngữ cảnh cần bổ sung. Level 3 chỉ có mã thay thế khi có finding đủ căn cứ và vùng thay thế hợp lệ.
+6. **Retry khi bản dự thảo vi phạm.** Module 3 loại bản dự thảo đó và chỉ sinh lại nếu còn thời gian. Có tối đa một lần sinh đầu và hai lần retry. AST–Log, truy xuất RAG, gọi Ollama và kiểm duyệt dùng chung deadline nội bộ 22 giây.
+
+### 3. Trả response cho Backend
+
+Ví dụ **HTTP 200** ở Level 2 khi câu lệnh dòng 23 truy cập list bằng chỉ số bằng độ dài list:
+
+```json
+{
+  "request_id": "request-1",
+  "hint_level": "Level 2",
+  "status": "success",
+  "answer": "Chỉ số truy cập đã vượt phần tử cuối. Hãy so sánh giá trị chỉ số và độ dài list tại dòng 23.",
+  "suggested_code": null,
+  "findings": [
+    {
+      "error_type": "RUNTIME_ERROR",
+      "error_code": "IndexError",
+      "error_location": {"relative_path": "src/main.py", "line": 23},
+      "root_cause": "Chỉ số dùng để truy cập bằng độ dài của list.",
+      "finding_status": "CORROBORATED",
+      "confidence": 0.85,
+      "evidence": ["AST [ast-1] (src/main.py:23)", "Runtime log [e1] (src/main.py:23)"]
+    }
+  ],
+  "target_range": {"relative_path": "src/main.py", "start_line": 21, "end_line": 23},
+  "required_context": [],
+  "analysis_limitations": ["CODE_EXCERPT", "STATIC_ANALYSIS_ONLY"],
+  "references": [],
+  "validation": {"status": "passed", "retries": 0},
+  "error": null
+}
+```
+
+`error_location` là vị trí lỗi của từng finding. `target_range` là phạm vi đoạn code do Backend gửi và là vùng áp dụng khi có `suggested_code`. `references` chỉ chứa nguồn RAG đã được truy xuất và viện dẫn hợp lệ. Backend dùng `hint_level`, `answer` và `suggested_code` để hiển thị phản hồi phù hợp trong Extension.
+
+| HTTP | Response lỗi |
+| --- | --- |
+| `401`, `413`, `422` | Lỗi kiểm tra đầu vào như token sai, request quá lớn hoặc JSON không hợp lệ. |
+| `502` | `GUARDRAIL_VIOLATION` khi đầu ra vẫn vi phạm sau số lần sinh lại cho phép. |
+| `503` | `LLM_UNAVAILABLE` khi cấu hình Ollama sai hoặc dịch vụ không phản hồi. |
+| `504` | `LLM_TIMEOUT` khi xử lý vượt ngân sách thời gian. |
+
+Với lỗi `502`, `503` và `504`, JSON có `status: "error"`, `validation.status: "failed"` và `error.code` kèm thông báo. Backend có thể ánh xạ `GUARDRAIL_VIOLATION` sang `AI_INVALID_RESPONSE` trước khi trả lỗi cho Extension.
