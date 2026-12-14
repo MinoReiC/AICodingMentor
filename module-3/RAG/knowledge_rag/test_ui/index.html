@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Module 3 · Test chẩn đoán</title>
+  <link rel="stylesheet" href="./assets/console.css">
+  <script src="./assets/console.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <div>
+        <p class="module">AICodingMentor · Module 3</p>
+        <h1>Test chẩn đoán</h1>
+      </div>
+      <code class="endpoint">POST /internal/v1/ai/diagnose</code>
+    </header>
+
+    <div class="workspace">
+      <form id="request-form" class="panel">
+        <div class="panel-heading">
+          <h2>Request</h2>
+          <button id="reset" class="secondary" type="button">Nạp JSON mẫu</button>
+        </div>
+        <label for="token">Token nội bộ</label>
+        <input id="token" type="password" placeholder="RAG_INTERNAL_TOKEN trong .env" autocomplete="off" required>
+        <label for="payload">JSON gửi từ Backend</label>
+        <textarea id="payload" spellcheck="false" required></textarea>
+        <div class="actions">
+          <button id="send" type="submit">Gửi request</button>
+          <span id="progress" role="status" aria-live="polite"></span>
+        </div>
+      </form>
+
+      <section class="panel response" aria-labelledby="response-heading">
+        <div class="panel-heading">
+          <h2 id="response-heading">Response</h2>
+          <button id="copy" class="secondary" type="button" disabled>Sao chép JSON</button>
+        </div>
+        <dl class="checks">
+          <div><dt>HTTP / Ollama</dt><dd id="http">Chưa gửi</dd></div>
+          <div><dt>RAG</dt><dd id="rag">Chưa truy xuất</dd></div>
+          <div><dt>Schema Spec Kit</dt><dd id="contract">Chưa kiểm tra</dd></div>
+          <div><dt>Guardrail</dt><dd id="validation">Chưa kiểm tra</dd></div>
+        </dl>
+        <pre id="result" tabindex="0" aria-label="Nội dung response JSON">Gửi request để xem JSON của Module 3.</pre>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

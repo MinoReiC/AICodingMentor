@@ -139,6 +139,22 @@ Test dùng ChromaDB tạm, embedding giả lập và Ollama mô phỏng. Có th�
 
 Để chạy riêng Guardrail, dùng `.\.venv\Scripts\python.exe -m pytest -q tests/test_ai_guardrail.py`.
 
+### Test toàn luồng trên trình duyệt
+
+Chạy Ollama và seed kho mẫu như phần trên, rồi mở API từ `module-3/RAG` với chế độ test:
+
+```powershell
+$env:RAG_TEST_UI = '1'
+.\.venv\Scripts\python.exe -m uvicorn knowledge_rag.api:create_app --factory --host 127.0.0.1 --port 8001
+```
+
+Đợi Uvicorn khởi động. Chế độ test nạp trước mô hình embedding nếu có kho ChromaDB, nên lần khởi động đầu có thể lâu hơn. Mở [trang test Module 3](http://127.0.0.1:8001/test-ui/), nhập `RAG_INTERNAL_TOKEN` từ `.env` và bấm **Gửi request**. Form có sẵn JSON mô phỏng lỗi `IndexError`. Em có thể sửa câu hỏi, đoạn code, dự án hoặc `hint_level` ngay trong ô JSON.
+
+- **HTTP / Ollama** hiển thị mã HTTP và thời gian của request thật vào `POST /internal/v1/ai/diagnose`.
+- **RAG** hiển thị trạng thái truy xuất, số chunk thực sự đưa vào prompt và số nguồn được viện dẫn trong response.
+- **Schema Spec Kit** kiểm tra response thành công theo JSON Schema Contract 2. Đây là cách kiểm tra contract của đặc tả trong luồng chạy.
+- **Guardrail** hiển thị kết quả kiểm duyệt và số lần retry. Khung **Response** giữ cấu trúc JSON mà Backend nhận được.
+
 ## Luồng xử lý request từ Backend
 
 Luồng dưới đây áp dụng cho **`POST /internal/v1/ai/diagnose`**, API chính để Backend lấy phản hồi theo cấp độ.

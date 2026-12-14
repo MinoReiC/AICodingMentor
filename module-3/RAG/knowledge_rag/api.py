@@ -21,7 +21,7 @@ from lxml.etree import XMLSyntaxError
 from pydantic import BaseModel
 from pymupdf import FileDataError
 
-from code_analysis.ai_diagnosis import failure, guarded_diagnose
+from code_analysis.ai_diagnosis import DiagnosisTrace, failure, guarded_diagnose
 from code_analysis.ai_response import AiResponse
 from code_analysis.analyzer import analyze
 from code_analysis.diagnosis import diagnose
@@ -29,6 +29,7 @@ from code_analysis.diagnosis_models import DiagnosisResult
 from code_analysis.models import MAX_ANALYSIS_BODY_BYTES, AnalysisRequest, AnalysisResult
 from code_analysis.ollama_runtime import InvalidModelOutput, OllamaRuntime, RuntimeConfigurationError, RuntimeUnavailable
 
+from .diagnosis_console import add_console_headers, mount_console
 from .embedding import Embedder
 from .extract import MAX_FILE_BYTES, SUPPORTED_SUFFIXES, Extracted, extract
 from .retrieval import RetrievedChunk, retrieve
@@ -87,6 +88,7 @@ def create_app(
     db_dir: Path | None = None,
     embedder_factory: Callable[[], Embedder] | None = None,
     diagnosis_runtime: OllamaRuntime | None = None,
+    enable_test_ui: bool | None = None,
 ) -> FastAPI:
     load_dotenv(BASE / ".env", override=False)
     token = internal_token if internal_token is not None else os.getenv("RAG_INTERNAL_TOKEN", "")
@@ -112,6 +114,14 @@ def create_app(
         )
 
     app = FastAPI(title="Module 3 AI Engine", max_body_size=MAX_FILE_BYTES + 64 * 1024)
+    test_ui_enabled = os.getenv("RAG_TEST_UI") == "1" if enable_test_ui is None else enable_test_ui
+    if test_ui_enabled:
+        mount_console(app)
+        if db_dir.is_dir():
+            try:
+                load_embedder()
+            except Exception as error:
+                LOG.warning("Test UI could not prewarm RAG (%s).", type(error).__name__)
 
     @app.post(
         "/internal/v1/analyze-code", response_model=AnalysisResult,
@@ -148,12 +158,18 @@ def create_app(
     )
     async def diagnose_for_backend(request: AnalysisRequest, response: Response) -> AiResponse:
         project = project_scope(request)
+        trace = DiagnosisTrace() if test_ui_enabled else None
         try:
             runtime = diagnosis_runtime if diagnosis_runtime is not None else OllamaRuntime.from_env()
         except RuntimeConfigurationError as error:
             response.status_code = 503
-            return failure(request, "LLM_UNAVAILABLE", str(error))
-        response.status_code, result = await guarded_diagnose(request, runtime, partial(gather_rag, project=project))
+            result = failure(request, "LLM_UNAVAILABLE", str(error))
+        else:
+            response.status_code, result = await guarded_diagnose(
+                request, runtime, partial(gather_rag, project=project), trace=trace,
+            )
+        if trace is not None:
+            add_console_headers(response, result, trace)
         return result
 
     @app.post(
