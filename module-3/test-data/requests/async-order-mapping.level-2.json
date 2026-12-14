@@ -1,0 +1,43 @@
+{
+  "request_id": "426f61e4-8fdb-45e0-87e4-47e8209761a9",
+  "session_id": "b94f2c6e-aa32-453b-9169-80d346706ee3",
+  "user_id": null,
+  "use_user_docs": false,
+  "message": "Vì sao trang tổng hợp đơn A-100 thỉnh thoảng bị KeyError: 'total' khi tải nhiều đơn cùng lúc, dù dữ liệu của A-100 có total? Lỗi khó tái hiện khi chỉ tải một đơn.",
+  "code_snippet": "import asyncio\n\n\nasync def build_summary(order_ids):\n    tasks = [asyncio.create_task(fetch_order(order_id)) for order_id in order_ids]\n    by_order_id = {}\n    for position, completed in enumerate(asyncio.as_completed(tasks)):\n        order_id = order_ids[position]\n        by_order_id[order_id] = await completed\n    return by_order_id[\"A-100\"][\"total\"]",
+  "relative_path": "src/orders/summary.py",
+  "line_offset": 120,
+  "language": "python",
+  "hint_level": "Level 2",
+  "parsed_error": {
+    "error_category": "RUNTIME",
+    "error_type": "KeyError",
+    "error_message": "'total'",
+    "error_line": 129
+  },
+  "raw_diagnostics": [],
+  "terminal_log": "Traceback (most recent call last):\n  File \"src/orders/summary.py\", line 129, in build_summary\n    return by_order_id[\"A-100\"][\"total\"]\nKeyError: 'total'",
+  "conversation_history": [],
+  "execution_trace": {
+    "function": "build_summary",
+    "input_order_ids": ["A-100", "B-200"],
+    "fetch_order_completions": [
+      {
+        "elapsed_ms": 8,
+        "requested_order_id": "B-200",
+        "result": { "order_id": "B-200", "status": "pending" }
+      },
+      {
+        "elapsed_ms": 47,
+        "requested_order_id": "A-100",
+        "result": { "order_id": "A-100", "status": "paid", "total": 125000 }
+      }
+    ],
+    "locals_at_error": {
+      "by_order_id": {
+        "A-100": { "order_id": "B-200", "status": "pending" },
+        "B-200": { "order_id": "A-100", "status": "paid", "total": 125000 }
+      }
+    }
+  }
+}

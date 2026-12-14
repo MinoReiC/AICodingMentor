@@ -1,0 +1,98 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mentor_postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env file}
+      POSTGRES_DB: coding_mentor
+    ports:
+      - "${POSTGRES_HOST_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./module-2/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d coding_mentor"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ai-engine:
+    build:
+      context: ./module-3
+      dockerfile: Dockerfile
+    container_name: mentor_ai_engine
+    ports:
+      - "8001:8001"
+    env_file:
+      - ./module-3/.env
+    environment:
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11435}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5-coder:3b}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-22}
+      CHROMA_PATH: /data/chroma_db
+      HF_HOME: /data/hf_cache
+      SENTENCE_TRANSFORMERS_HOME: /data/hf_cache/sentence-transformers
+      EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+      RAG_TOP_K: ${RAG_TOP_K:-4}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - chroma_data:/data/chroma_db
+      - ${RAG_HF_CACHE:-D:/RAG_AI_MENTOR/hf_cache}:/data/hf_cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, urllib.request; data=json.loads(urllib.request.urlopen('http://127.0.0.1:8001/internal/v1/health', timeout=3).read()); assert data.get('status') in ('ok', 'degraded')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+
+  backend:
+    build:
+      context: ./module-2
+      dockerfile: Dockerfile
+    container_name: mentor_backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./module-2/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the root .env file}@postgres:5432/coding_mentor
+      SQLITE_FALLBACK_PATH: /app/mentor_local.db
+      ENABLE_HISTORY_STORAGE: "true"
+      AI_ENGINE_URL: http://ai-engine:8001
+      MODULE3_INTERNAL_TOKEN: ${MODULE3_INTERNAL_TOKEN:?Set MODULE3_INTERNAL_TOKEN in the root .env file}
+      AI_TIMEOUT_SECONDS: "25"
+      MOCK_AI_MODE: "${MOCK_AI_MODE:-false}"
+      UPLOAD_DIR: /app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ai-engine:
+        condition: service_healthy
+    volumes:
+      - backend_uploads:/app/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgdata:
+  chroma_data:
+  backend_uploads:

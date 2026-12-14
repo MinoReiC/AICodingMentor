@@ -20,6 +20,14 @@ uploads/*
 !uploads/.gitkeep
 chroma_db/
 
+# Module runtime caches and generated outputs
+/.tools/
+/.pytest_cache/
+/module-3/.tools/
+/module-3/.specify/
+/module-3/output/
+/module-2/.pytest_cache/
+
 # OS & Editor junk
 .DS_Store
 Thumbs.db

@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+import os
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import fitz
+from docx import Document
+from docx.opc.exceptions import PackageNotFoundError
+from dotenv import dotenv_values
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+SEED_DIRECTORY = Path(__file__).resolve().parents[1] / "knowledge" / "seed"
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+class RagUnavailableError(RuntimeError):
+    pass
+
+
+def _config_value(key: str, default: str) -> str:
+    config = {**dotenv_values(ENV_FILE, interpolate=False), **os.environ}
+    return (config.get(key) or "").strip() or default
+
+
+def configured_top_k() -> int:
+    try:
+        top_k = int(_config_value("RAG_TOP_K", "5"))
+    except ValueError:
+        raise ValueError("RAG_TOP_K phải là số nguyên từ 1 đến 5.") from None
+    if not 1 <= top_k <= 5:
+        raise ValueError("RAG_TOP_K phải là số nguyên từ 1 đến 5.")
+    return top_k
+
+
+def chunk_text(text: str, *, chunk_size: int = 800, chunk_overlap: int = 100) -> list[str]:
+    if chunk_size <= 0 or chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("Kích thước chunk hoặc overlap không hợp lệ.")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        add_start_index=False,
+    )
+    return [chunk.strip() for chunk in splitter.split_text(text) if chunk.strip()]
+
+
+def stable_chunk_id(document_id: str, content_version: str, index: int) -> str:
+    identity = f"{document_id}:{content_version}:{index}".encode("utf-8")
+    return hashlib.sha256(identity).hexdigest()
+
+
+def build_scope_filter(*, use_user_docs: bool, user_id: str | None) -> dict[str, Any]:
+    if use_user_docs and user_id and user_id.strip():
+        return {
+            "$or": [
+                {"scope": "GLOBAL"},
+                {"$and": [{"scope": "USER"}, {"user_id": user_id.strip()}]},
+            ]
+        }
+    return {"scope": "GLOBAL"}
+
+
+def extract_document_text(file_name: str, content: bytes) -> list[dict[str, Any]]:
+    if not content:
+        raise ValueError("Tệp tải lên bị rỗng.")
+    if len(content) > MAX_DOCUMENT_BYTES:
+        raise ValueError("Dung lượng tệp vượt quá giới hạn 10 MB.")
+
+    extension = Path(file_name).suffix.lower()
+    if extension == ".pdf":
+        try:
+            with fitz.open(stream=content, filetype="pdf") as pdf:
+                pages = [
+                    {"page": number, "text": page.get_text("text").strip()}
+                    for number, page in enumerate(pdf, start=1)
+                ]
+        except (fitz.FileDataError, fitz.EmptyFileError, ValueError):
+            raise ValueError("Không thể đọc nội dung PDF.") from None
+    elif extension == ".docx":
+        try:
+            document = Document(io.BytesIO(content))
+        except (ValueError, OSError, PackageNotFoundError, zipfile.BadZipFile):
+            raise ValueError("Không thể đọc nội dung DOCX.") from None
+        sections = [paragraph.text.strip() for paragraph in document.paragraphs if paragraph.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                if cells:
+                    sections.append(" | ".join(cells))
+        pages = [{"page": 1, "text": "\n".join(sections)}]
+    else:
+        raise ValueError("Chỉ chấp nhận tệp định dạng .pdf hoặc .docx.")
+
+    if not any(page["text"] for page in pages):
+        raise ValueError("Không trích xuất được văn bản từ tài liệu.")
+    return pages
+
+
+class RagService:
+    def __init__(self) -> None:
+        self._client = None
+        self._collection = None
+        self._embedder = None
+        self._ready = False
+        self._failure_code: str | None = None
+
+    @property
+    def status(self) -> str:
+        if self._ready:
+            return "ready"
+        return "unavailable"
+
+    @property
+    def failure_code(self) -> str | None:
+        return self._failure_code
+
+    def initialize(self) -> None:
+        if self._ready:
+            return
+
+        try:
+            model_cache = Path(_config_value("HF_HOME", "D:/RAG_AI_MENTOR/hf_cache"))
+            sentence_cache = Path(
+                _config_value(
+                    "SENTENCE_TRANSFORMERS_HOME",
+                    str(model_cache / "sentence-transformers"),
+                )
+            )
+            model_cache.mkdir(parents=True, exist_ok=True)
+            sentence_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["HF_HOME"] = str(model_cache)
+            os.environ["SENTENCE_TRANSFORMERS_HOME"] = str(sentence_cache)
+            os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+
+            import chromadb
+            from sentence_transformers import SentenceTransformer
+
+            model_name = _config_value("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+            model = SentenceTransformer(
+                model_name,
+                cache_folder=str(sentence_cache),
+                device="cpu",
+            )
+            persistent_path = Path(_config_value("CHROMA_PATH", "D:/RAG_AI_MENTOR/chroma_db"))
+            persistent_path.mkdir(parents=True, exist_ok=True)
+            client = chromadb.PersistentClient(path=str(persistent_path))
+            collection = client.get_or_create_collection(
+                name="coding_mentor_knowledge",
+                metadata={"hnsw:space": "cosine"},
+            )
+            self._client = client
+            self._collection = collection
+            self._embedder = model
+            self._seed_knowledge()
+            self._ready = True
+            self._failure_code = None
+        except Exception as error:
+            self._failure_code = type(error).__name__
+            logger.error("rag_initialization_failed failure_type=%s", self._failure_code)
+            raise RagUnavailableError("Không khởi tạo được kho tri thức cục bộ.") from error
+
+    def _encode(self, texts: list[str]) -> list[list[float]]:
+        if self._embedder is None:
+            raise RagUnavailableError("Embedding chưa sẵn sàng.")
+        return self._embedder.encode(
+            texts,
+            batch_size=32,
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
+        ).tolist()
+
+    @staticmethod
+    def _programming_language(file_name: str) -> str:
+        seed_language = Path(file_name).stem.split("-", maxsplit=1)[0].lower()
+        if seed_language in {"python", "java", "cpp", "javascript"}:
+            return seed_language
+        return "plaintext"
+
+    def _index_pages(
+        self,
+        *,
+        document_id: str,
+        scope: str,
+        user_id: str | None,
+        file_name: str,
+        pages: list[dict[str, Any]],
+    ) -> int:
+        if self._collection is None:
+            raise RagUnavailableError("Kho vector chưa sẵn sàng.")
+
+        content = "\n".join(page["text"] for page in pages)
+        version = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        documents: list[str] = []
+        metadatas: list[dict[str, Any]] = []
+        for page in pages:
+            for chunk in chunk_text(page["text"]):
+                documents.append(chunk)
+                metadatas.append(
+                    {
+                        "document_id": document_id,
+                        "content_version": version,
+                        "scope": scope,
+                        "user_id": user_id or "",
+                        "file_name": file_name,
+                        "page": int(page["page"]),
+                        "programming_language": self._programming_language(file_name),
+                    }
+                )
+        if not documents:
+            raise ValueError("Tài liệu không tạo được chunk văn bản.")
+
+        ids = [stable_chunk_id(document_id, version, index) for index in range(len(documents))]
+        self._collection.upsert(
+            ids=ids,
+            documents=documents,
+            metadatas=metadatas,
+            embeddings=self._encode(documents),
+        )
+        existing = self._collection.get(where={"document_id": document_id}, include=[])
+        current_ids = set(ids)
+        stale_ids = [chunk_id for chunk_id in existing["ids"] if chunk_id not in current_ids]
+        if stale_ids:
+            self._collection.delete(ids=stale_ids)
+        return len(documents)
+
+    def _seed_knowledge(self) -> None:
+        if not SEED_DIRECTORY.exists():
+            return
+        for seed_file in sorted(SEED_DIRECTORY.glob("*.md")):
+            text = seed_file.read_text(encoding="utf-8").strip()
+            if text:
+                self._index_pages(
+                    document_id=f"seed:{seed_file.stem}",
+                    scope="GLOBAL",
+                    user_id=None,
+                    file_name=seed_file.name,
+                    pages=[{"page": 1, "text": text}],
+                )
+
+    def ingest_document(
+        self,
+        *,
+        document_id: str,
+        scope: str,
+        user_id: str | None,
+        file_name: str,
+        content: bytes,
+    ) -> int:
+        if not self._ready:
+            raise RagUnavailableError("Kho tri thức cục bộ chưa sẵn sàng.")
+        if scope not in {"GLOBAL", "USER"}:
+            raise ValueError("Phạm vi tài liệu không hợp lệ.")
+        if scope == "USER" and not user_id:
+            raise ValueError("Tài liệu USER cần user_id.")
+        pages = extract_document_text(file_name, content)
+        return self._index_pages(
+            document_id=document_id,
+            scope=scope,
+            user_id=user_id if scope == "USER" else None,
+            file_name=Path(file_name).name,
+            pages=pages,
+        )
+
+    def delete_document(self, document_id: str) -> bool:
+        if not self._ready or self._collection is None:
+            raise RagUnavailableError("Kho tri thức cục bộ chưa sẵn sàng.")
+        existing = self._collection.get(where={"document_id": document_id}, include=[])
+        if not existing["ids"]:
+            return False
+        self._collection.delete(ids=existing["ids"])
+        return True
+
+    @staticmethod
+    def _query_tokens(query: str) -> set[str]:
+        stop_words = {
+            "the", "and", "for", "with", "this", "that", "from", "into", "line",
+            "file", "code", "error", "lỗi", "của", "trong", "khi", "chạy", "đoạn",
+            "này", "hãy", "phân", "tích", "theo", "cấp", "hướng", "dẫn", "đã", "chọn",
+            "tôi", "gặp", "def", "return", "var", "let", "const", "int", "void",
+        }
+        raw = re.findall(r"[A-Za-z0-9_+#.-]{2,}", query.lower())
+        tokens: set[str] = set()
+        for token in raw:
+            for part in re.split(r"[.\-_/]+", token):
+                cleaned = part.strip(".,:;()[]{}")
+                if len(cleaned) >= 2 and cleaned not in stop_words:
+                    tokens.add(cleaned)
+        return tokens
+
+    @staticmethod
+    def _dedupe_key(text: str, metadata: dict[str, Any]) -> str:
+        normalized = " ".join(text.split()).lower()[:240]
+        return f"{metadata.get('document_id', '')}:{normalized}"
+
+    @staticmethod
+    def _rerank_score(
+        *,
+        distance_value: float,
+        text: str,
+        metadata: dict[str, Any],
+        query_tokens: set[str],
+        normalized_language: str | None,
+    ) -> float:
+        semantic = max(0.0, min(1.0, 1.0 - distance_value))
+        haystack = f"{metadata.get('file_name', '')}\n{text}".lower()
+        if query_tokens:
+            hits = sum(1 for token in query_tokens if token in haystack)
+            lexical = min(1.0, hits / min(len(query_tokens), 6))
+        else:
+            lexical = 0.0
+
+        chunk_lang = str(metadata.get("programming_language") or "plaintext").lower()
+        lang_bonus = 0.0
+        if normalized_language in {"python", "java", "cpp", "javascript"}:
+            if chunk_lang == normalized_language:
+                lang_bonus = 0.16
+            elif chunk_lang == "plaintext":
+                lang_bonus = 0.03
+            else:
+                lang_bonus = -0.14
+
+        scope_bonus = 0.03 if metadata.get("scope") == "USER" else 0.0
+        score = 0.68 * semantic + 0.32 * lexical + lang_bonus + scope_bonus
+        return round(max(0.0, min(1.0, score)), 4)
+
+    def search(
+        self,
+        *,
+        query: str,
+        user_id: str | None,
+        use_user_docs: bool,
+        top_k: int,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self._ready or self._collection is None:
+            raise RagUnavailableError("Kho tri thức cục bộ chưa sẵn sàng.")
+        count = self._collection.count()
+        if count == 0:
+            return []
+
+        normalized_language = (language or "").strip().lower() or None
+        query_tokens = self._query_tokens(query)
+        candidate_k = min(max(top_k * 3, 12), count)
+        candidates: dict[str, dict[str, Any]] = {}
+        scopes = [{"scope": "GLOBAL"}]
+        if use_user_docs and user_id and user_id.strip():
+            scopes.append({"$and": [{"scope": "USER"}, {"user_id": user_id.strip()}]})
+
+        embedding = self._encode([query[:4000]])[0]
+        for scope_filter in scopes:
+            results = self._collection.query(
+                query_embeddings=[embedding],
+                n_results=candidate_k,
+                where=scope_filter,
+                include=["documents", "metadatas", "distances"],
+            )
+            ids = results.get("ids", [[]])[0]
+            documents = results.get("documents", [[]])[0]
+            metadatas = results.get("metadatas", [[]])[0]
+            distances = results.get("distances", [[]])[0]
+            for chunk_id, text, metadata, distance in zip(ids, documents, metadatas, distances, strict=True):
+                distance_value = float(distance)
+                if not text or not metadata or distance_value > 0.9:
+                    continue
+                relevance = self._rerank_score(
+                    distance_value=distance_value,
+                    text=text,
+                    metadata=metadata,
+                    query_tokens=query_tokens,
+                    normalized_language=normalized_language,
+                )
+                if distance_value > 0.8 and relevance < 0.32:
+                    continue
+                dedupe_key = self._dedupe_key(text, metadata)
+                candidate = {
+                    "chunk_id": chunk_id,
+                    "text": text,
+                    "metadata": metadata,
+                    "distance": distance_value,
+                    "relevance": relevance,
+                }
+                existing = candidates.get(dedupe_key)
+                if existing is None or candidate["relevance"] > existing["relevance"]:
+                    candidates[dedupe_key] = candidate
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda match: (-match["relevance"], match["distance"]),
+        )
+        return ranked[: max(1, top_k)]
+
+
+rag_service = RagService()

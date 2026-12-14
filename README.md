@@ -10,7 +10,7 @@ Hệ thống trợ lý AI hỗ trợ sinh viên/lập trình viên gỡ lỗi th
 | :--- | :--- | :--- | :--- | :--- |
 | **Nhóm 3.2** | **Module 1 — Client** (VS Code Extension `.vsix`) | `module-1` | `module-1/` | TypeScript, ReactJS Webview, VS Code API |
 | **Nhóm 3.3** | **Module 2 — Backend Orchestrator** | `module-2` | `module-2/` | Python, FastAPI, PostgreSQL (SQLite fallback) |
-| **Nhóm 3.1** | **Module 3 — AI & RAG Engine** | `module-3` | `module-3/` | Python, FastAPI, Gemini/Ollama, ChromaDB, Spec-Kit |
+| **Nhóm 3.1** | **Module 3 — AI & RAG Engine** | `module-3` | `module-3/` | Python, FastAPI, Ollama local, ChromaDB, Spec-Kit |
 | **Chung** | Tài liệu SRS & API Contract | `main` | `docs/` | Markdown / DOCX / OpenAPI |
 
 ---
@@ -28,7 +28,35 @@ Hệ thống trợ lý AI hỗ trợ sinh viên/lập trình viên gỡ lỗi th
 
 ---
 
-## 3. Chạy thử nhanh Module 2 (`module-2/`)
+## 3. Chạy bản tích hợp Module 2 + Module 3 với Ollama
+
+Từ thư mục gốc của repository, tạo các file cấu hình cục bộ từ mẫu:
+
+```powershell
+if (!(Test-Path -LiteralPath '.\.env')) {
+    Copy-Item '.\.env.example' '.\.env'
+}
+if (!(Test-Path -LiteralPath '.\module-2\.env')) {
+    Copy-Item '.\module-2\.env.example' '.\module-2\.env'
+}
+if (!(Test-Path -LiteralPath '.\module-3\.env')) {
+    Copy-Item '.\module-3\.env.example' '.\module-3\.env'
+}
+```
+
+Đặt mật khẩu PostgreSQL và một token ngẫu nhiên đủ mạnh trong `.env`; dùng cùng
+`MODULE3_INTERNAL_TOKEN` trong cả ba file `.env` (root, `module-2`, `module-3`).
+Sau đó bật Ollama local tại cổng được cấu hình trong `.env` và chạy:
+
+```powershell
+docker compose up -d --build
+docker compose ps
+```
+
+API Module 2: `http://localhost:8000/docs`. Kết quả kiểm thử thật được lưu tại
+`module-2\output\real-integration-response.json`. Không cần Gemini API key.
+
+## 4. Chạy riêng Module 2 (`module-2/`)
 
 ```bash
 cd module-2

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+output/
+mentor_local.db
+.env
+.git/
+uploads/*.pdf
+uploads/*.docx
+tests/
