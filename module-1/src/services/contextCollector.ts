@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import {
   ContextPreview,
   DiagnosticItem,
+  DiagnosticSeverityLabel,
   FileContext,
   ScopeMode,
 } from '../types/contract';
@@ -11,18 +12,23 @@ export interface CollectedCodeContext {
   language: string;
   diagnostics: DiagnosticItem[];
   file_context: FileContext;
+  selectionRange: vscode.Range | null;
 }
 
 export type CollectContextResult =
   | { ok: true; data: CollectedCodeContext }
   | { ok: false; reason: 'NO_ACTIVE_EDITOR'; message: string };
 
+export interface CollectOptions {
+  autoCollectDiagnostics?: boolean;
+}
+
 /**
- * Collects active editor code (selection or full file) and Error-level IDE diagnostics.
- * Never collects workspace-wide files or terminal logs.
+ * Collects active editor code (SELECTION or ACTIVE_FILE), document version,
+ * and 1-indexed IDE diagnostics. Never collects workspace-wide files.
  */
 export class ContextCollector {
-  public collect(): CollectContextResult {
+  public collect(options: CollectOptions = {}): CollectContextResult {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       return {
@@ -34,8 +40,12 @@ export class ContextCollector {
 
     const document = editor.document;
     const relativePath = vscode.workspace.asRelativePath(document.uri);
-    const { code, scopeMode, startLine, endLine } = this.extractCodeScope(editor);
-    const diagnostics = this.collectErrorDiagnostics(document.uri, relativePath);
+    const { code, scopeMode, startLine, endLine, selectionRange } =
+      this.extractCodeScope(editor);
+    const collectDiags = options.autoCollectDiagnostics !== false;
+    const diagnostics = collectDiags
+      ? this.collectDiagnostics(document.uri, relativePath)
+      : [];
 
     return {
       ok: true,
@@ -48,12 +58,14 @@ export class ContextCollector {
           scope_mode: scopeMode,
           start_line: startLine,
           end_line: endLine,
+          document_version: document.version,
         },
+        selectionRange,
       },
     };
   }
 
-  public getPreview(): ContextPreview | null {
+  public getPreview(options: CollectOptions = {}): ContextPreview | null {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       return null;
@@ -61,18 +73,23 @@ export class ContextCollector {
 
     const document = editor.document;
     const relativePath = vscode.workspace.asRelativePath(document.uri);
-    const { scopeMode, startLine, endLine } = this.extractCodeScope(editor);
-    const errorCount = vscode.languages
-      .getDiagnostics(document.uri)
-      .filter((d) => d.severity === vscode.DiagnosticSeverity.Error).length;
+    const { code, scopeMode, startLine, endLine } = this.extractCodeScope(editor);
+    const collectDiags = options.autoCollectDiagnostics !== false;
+    const errorCount = collectDiags
+      ? vscode.languages
+          .getDiagnostics(document.uri)
+          .filter((d) => d.severity === vscode.DiagnosticSeverity.Error).length
+      : 0;
 
     return {
       relative_path: relativePath,
       scope_mode: scopeMode,
       start_line: startLine,
       end_line: endLine,
+      document_version: document.version,
       language: document.languageId,
       error_count: errorCount,
+      line_count: code.split(/\r?\n/).length,
     };
   }
 
@@ -81,43 +98,80 @@ export class ContextCollector {
     scopeMode: ScopeMode;
     startLine: number;
     endLine: number;
+    selectionRange: vscode.Range | null;
   } {
     const document = editor.document;
     const selection = editor.selection;
 
     if (!selection.isEmpty) {
+      const range = new vscode.Range(selection.start, selection.end);
       return {
-        code: document.getText(selection),
+        code: document.getText(range),
         scopeMode: 'SELECTION',
         startLine: selection.start.line + 1,
         endLine: selection.end.line + 1,
+        selectionRange: range,
       };
     }
 
     return {
       code: document.getText(),
-      scopeMode: 'FULL_FILE',
+      scopeMode: 'ACTIVE_FILE',
       startLine: 1,
       endLine: document.lineCount,
+      selectionRange: null,
     };
   }
 
-  private collectErrorDiagnostics(
+  private collectDiagnostics(
     uri: vscode.Uri,
     relativePath: string
   ): DiagnosticItem[] {
     return vscode.languages
       .getDiagnostics(uri)
-      .filter((diag) => diag.severity === vscode.DiagnosticSeverity.Error)
+      .slice()
+      .sort((a, b) => a.severity - b.severity || a.range.start.line - b.range.start.line)
+      .slice(0, 50)
       .map((diag) => ({
         message: diag.message,
-        severity: 'Error' as const,
+        severity: this.mapSeverity(diag.severity),
         file: relativePath,
         start_line: diag.range.start.line + 1,
         start_column: diag.range.start.character + 1,
         end_line: diag.range.end.line + 1,
         end_column: diag.range.end.character + 1,
+        code: this.extractDiagnosticCode(diag.code),
         source: diag.source ?? 'IDE',
       }));
+  }
+
+  private mapSeverity(severity: vscode.DiagnosticSeverity): DiagnosticSeverityLabel {
+    switch (severity) {
+      case vscode.DiagnosticSeverity.Error:
+        return 'Error';
+      case vscode.DiagnosticSeverity.Warning:
+        return 'Warning';
+      case vscode.DiagnosticSeverity.Information:
+        return 'Information';
+      case vscode.DiagnosticSeverity.Hint:
+        return 'Hint';
+      default:
+        return 'Error';
+    }
+  }
+
+  private extractDiagnosticCode(
+    code: vscode.Diagnostic['code']
+  ): string | number | null {
+    if (code === undefined || code === null) {
+      return null;
+    }
+    if (typeof code === 'string' || typeof code === 'number') {
+      return code;
+    }
+    if (typeof code === 'object' && 'value' in code) {
+      return code.value;
+    }
+    return null;
   }
 }

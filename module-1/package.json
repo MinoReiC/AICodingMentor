@@ -44,6 +44,14 @@
       {
         "command": "aiCodingMentor.askMentor",
         "title": "Ask AI Coding Mentor"
+      },
+      {
+        "command": "aiCodingMentor.showClientId",
+        "title": "AI Coding Mentor: View / Copy Client ID"
+      },
+      {
+        "command": "aiCodingMentor.resetClientId",
+        "title": "AI Coding Mentor: Reset / Set Client ID"
       }
     ],
     "menus": {
@@ -74,6 +82,28 @@
           "type": "string",
           "default": "http://localhost:8000",
           "description": "Base URL of the Backend Orchestrator REST API (used when Mock Mode is disabled)."
+        },
+        "aiCodingMentor.requestTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "description": "HTTP request timeout in milliseconds for analyze requests."
+        },
+        "aiCodingMentor.maxCodeLines": {
+          "type": "number",
+          "default": 300,
+          "minimum": 1,
+          "description": "Maximum number of code lines allowed per debug request before prompting for a smaller selection."
+        },
+        "aiCodingMentor.includeTerminalByDefault": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the Terminal Log toggle is enabled by default in the sidebar."
+        },
+        "aiCodingMentor.autoCollectDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically collect IDE diagnostics from the active editor when sending a debug request."
         }
       }
     }

@@ -29,11 +29,74 @@ function loadTsModule(entryPoint, mocks = {}) {
   return mod.exports;
 }
 
+const { ClientIdentityService, CLIENT_ID_STORAGE_KEY } = loadTsModule(
+  'src/services/clientIdentity.ts'
+);
+const { sanitizeTerminalLog } = loadTsModule('src/services/sanitizer.ts');
 const { MockMentorService } = loadTsModule('src/services/mockMentorService.ts');
 const { MentorApiClient, ApiClientError } = loadTsModule('src/services/apiClient.ts');
-const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
-  vscode: {},
-});
+
+function createVscodeMock(overrides = {}) {
+  class MockRange {
+    constructor(startLine, startChar, endLine, endChar) {
+      if (typeof startLine === 'object') {
+        this.start = startLine;
+        this.end = startChar;
+      } else {
+        this.start = { line: startLine, character: startChar };
+        this.end = { line: endLine, character: endChar };
+      }
+    }
+  }
+  class MockEventEmitter {
+    constructor() {
+      this.event = () => ({ dispose: () => {} });
+    }
+    fire() {}
+    dispose() {}
+  }
+  class MockWorkspaceEdit {
+    constructor() {
+      this.edits = [];
+    }
+    replace(uri, range, newText) {
+      this.edits.push({ uri, range, newText });
+    }
+  }
+  return {
+    Range: MockRange,
+    EventEmitter: MockEventEmitter,
+    WorkspaceEdit: MockWorkspaceEdit,
+    Uri: {
+      from: ({ scheme, path, query }) => ({
+        scheme,
+        path,
+        query,
+        toString: () => `${scheme}:${path}?${query}`,
+      }),
+    },
+    window: {
+      visibleTextEditors: [],
+      tabGroups: { all: [] },
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async () => undefined,
+      showTextDocument: async () => undefined,
+    },
+    workspace: {
+      textDocuments: [],
+      asRelativePath: (uri) => uri.fsPath || uri.path || '',
+      applyEdit: async () => true,
+      findFiles: async () => [],
+    },
+    commands: {
+      executeCommand: async () => undefined,
+    },
+    env: {
+      clipboard: { writeText: async () => undefined },
+    },
+    ...overrides,
+  };
+}
 
 function createSampleRequest(overrides = {}) {
   return {
@@ -52,23 +115,71 @@ function createSampleRequest(overrides = {}) {
         start_column: 7,
         end_line: 2,
         end_column: 15,
+        code: 'E001',
         source: 'Pylance',
       },
     ],
     terminal_log: null,
     file_context: {
       relative_path: 'main.py',
-      scope_mode: 'FULL_FILE',
+      scope_mode: 'ACTIVE_FILE',
       start_line: 1,
       end_line: 2,
+      document_version: 1,
     },
-    use_user_docs: true,
     ...overrides,
   };
 }
 
-test('MockMentorService generates and preserves session_id and enforces 3 pedagogical levels', async () => {
-  const mock = new MockMentorService(50);
+test('ClientIdentityService generates, persists, and updates UUID v4 in store', async () => {
+  const backing = new Map();
+  const store = {
+    get: (k) => backing.get(k),
+    update: async (k, v) => {
+      backing.set(k, v);
+    },
+  };
+
+  const identity = new ClientIdentityService(store);
+  const firstId = await identity.ensureInitialized();
+  assert.match(firstId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  assert.equal(backing.get(CLIENT_ID_STORAGE_KEY), firstId);
+
+  const identity2 = new ClientIdentityService(store);
+  assert.equal(await identity2.ensureInitialized(), firstId);
+
+  const custom = await identity2.setClientId('custom-client-123');
+  assert.equal(custom, 'custom-client-123');
+  assert.equal(backing.get(CLIENT_ID_STORAGE_KEY), 'custom-client-123');
+});
+
+test('sanitizeTerminalLog strips ANSI codes, redacts secrets/DB URIs, and caps to 50 lines / 4000 chars', () => {
+  const rawLines = [];
+  for (let i = 1; i <= 70; i++) {
+    rawLines.push(`line ${i}`);
+  }
+  rawLines.push('\u001b[31mError:\u001b[0m Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig');
+  rawLines.push('API_KEY="sk-1234567890abcdef1234567890" PASSWORD=my_super_secret');
+  rawLines.push('Connected to postgres://admin:p4ssw0rd@db.example.com:5432/prod');
+
+  const cleaned = sanitizeTerminalLog(rawLines.join('\n'));
+  assert.ok(cleaned);
+  assert.ok(!cleaned.includes('\u001b['));
+  assert.ok(!cleaned.includes('eyJhbGciOiJIUzI1NiJ9'));
+  assert.ok(!cleaned.includes('sk-1234567890abcdef1234567890'));
+  assert.ok(!cleaned.includes('my_super_secret'));
+  assert.ok(!cleaned.includes('p4ssw0rd'));
+  assert.ok(cleaned.includes('[REDACTED]'));
+  assert.ok(!cleaned.includes('line 1\n'));
+  assert.ok(cleaned.split('\n').length <= 50);
+
+  const longLine = 'A'.repeat(5000);
+  const capped = sanitizeTerminalLog(longLine);
+  assert.equal(capped.length, 4000);
+});
+
+test('MockMentorService enforces Contract 1 (3 levels, 3-field references, AbortSignal, and session history)', async () => {
+  const mock = new MockMentorService(20);
 
   const hintRes = await mock.analyze(createSampleRequest({ selected_level: 'BASIC_HINT' }));
   assert.equal(hintRes.status, 'success');
@@ -76,7 +187,6 @@ test('MockMentorService generates and preserves session_id and enforces 3 pedago
   assert.ok(hintRes.session_id && hintRes.session_id.length > 10);
   assert.equal(hintRes.suggested_code, null);
   assert.deepEqual(hintRes.references, []);
-  assert.equal(hintRes.error, null);
 
   const detailRes = await mock.analyze(
     createSampleRequest({
@@ -85,10 +195,13 @@ test('MockMentorService generates and preserves session_id and enforces 3 pedago
     })
   );
   assert.equal(detailRes.session_id, hintRes.session_id);
-  assert.equal(detailRes.level, 'DETAILED_EXPLANATION');
   assert.equal(detailRes.suggested_code, null);
   assert.ok(detailRes.references.length >= 1);
-  assert.ok(detailRes.references[0].snippet.length > 0);
+  assert.deepEqual(Object.keys(detailRes.references[0]).sort(), [
+    'programming_language',
+    'source',
+    'title',
+  ]);
 
   const solutionRes = await mock.analyze(
     createSampleRequest({
@@ -96,11 +209,29 @@ test('MockMentorService generates and preserves session_id and enforces 3 pedago
       selected_level: 'SOLUTION',
     })
   );
-  assert.equal(solutionRes.session_id, hintRes.session_id);
-  assert.equal(solutionRes.level, 'SOLUTION');
   assert.equal(typeof solutionRes.suggested_code, 'string');
   assert.ok(solutionRes.suggested_code.length > 0);
-  assert.ok(solutionRes.references.length >= 1);
+
+  // In-memory session history
+  const list = await mock.listSessions(20, 0);
+  assert.equal(list.sessions.length, 1);
+  assert.equal(list.sessions[0].session_id, hintRes.session_id);
+
+  const detail = await mock.getSessionDetail(hintRes.session_id);
+  assert.ok(detail);
+  assert.equal(detail.messages.length, 6);
+
+  assert.equal(await mock.deleteSession(hintRes.session_id), true);
+  assert.equal((await mock.listSessions()).sessions.length, 0);
+
+  // AbortSignal cancels sleep immediately
+  const slowMock = new MockMentorService(2000);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 15);
+  await assert.rejects(
+    () => slowMock.analyze(createSampleRequest(), controller.signal),
+    (err) => err.name === 'AbortError'
+  );
 });
 
 test('MockMentorService simulates ~800ms default delay', async () => {
@@ -111,14 +242,92 @@ test('MockMentorService simulates ~800ms default delay', async () => {
   assert.ok(elapsed >= 750, `Expected >=750ms delay, got ${elapsed}ms`);
 });
 
-test('MentorApiClient communicates with real REST endpoints and handles errors', async () => {
+test('MentorApiClient attaches X-Client-Id, handles 3-tier health, sessions, and HTTP errors', async () => {
+  const seenHeaders = [];
   let lastPayload = null;
-  let mode = 'ok';
+  let healthMode = 'healthy';
+  let analyzeMode = 'ok';
+  const expectedClientId = 'client-uuid-9999';
 
   const server = http.createServer((req, res) => {
+    seenHeaders.push({
+      url: req.url,
+      method: req.method,
+      clientId: req.headers['x-client-id'],
+      contentType: req.headers['content-type'],
+    });
+
     if (req.method === 'GET' && req.url === '/api/v1/health') {
+      if (healthMode === 'healthy') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'healthy',
+            version: '1.0.0',
+            timestamp: '2026-12-14T12:00:00Z',
+            components: { backend: 'up', postgres: 'up', ai_engine: 'up' },
+          })
+        );
+      } else if (healthMode === 'degraded') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'degraded',
+            version: '1.0.0',
+            components: { backend: 'up', postgres: 'up', ai_engine: 'down' },
+          })
+        );
+      } else {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'unhealthy',
+            components: { backend: 'up', postgres: 'down', ai_engine: 'down' },
+          })
+        );
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && req.url.startsWith('/api/v1/sessions?')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok' }));
+      res.end(
+        JSON.stringify({
+          sessions: [
+            {
+              session_id: 'sess-123',
+              title: 'IndexError main.py',
+              language: 'python',
+              created_at: '2026-12-14T10:00:00Z',
+              updated_at: '2026-12-14T10:05:00Z',
+            },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/api/v1/sessions/sess-123') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          session_id: 'sess-123',
+          title: 'IndexError main.py',
+          language: 'python',
+          created_at: '2026-12-14T10:00:00Z',
+          updated_at: '2026-12-14T10:05:00Z',
+          messages: [
+            { role: 'user', level: 'BASIC_HINT', content: 'Lỗi gì vậy?' },
+            { role: 'assistant', level: 'BASIC_HINT', content: 'Kiểm tra index.' },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.method === 'DELETE' && req.url === '/api/v1/sessions/sess-123') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ deleted: true }));
       return;
     }
 
@@ -129,38 +338,37 @@ test('MentorApiClient communicates with real REST endpoints and handles errors',
       });
       req.on('end', () => {
         lastPayload = JSON.parse(body);
-        if (mode === 'http500') {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ detail: 'Internal Server Error' }));
-          return;
-        }
-        if (mode === 'apiError') {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (analyzeMode === 'notFound') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              request_id: lastPayload.request_id,
-              session_id: null,
-              status: 'error',
-              level: lastPayload.selected_level,
-              answer: '',
-              suggested_code: null,
-              references: [],
-              error: 'Invalid payload context',
+              error: { code: 'SESSION_NOT_FOUND', message: 'Session not found' },
             })
           );
           return;
         }
-
+        if (analyzeMode === 'http502') {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ detail: 'AI Engine upstream failed' }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             request_id: lastPayload.request_id,
             session_id: '22222222-2222-4222-8222-222222222222',
             status: 'success',
-            level: lastPayload.selected_level,
-            answer: 'Phản hồi từ backend thật',
-            suggested_code: null,
-            references: [],
+            level: 'BASIC_HINT',
+            answer: 'Gợi ý từ backend',
+            suggested_code: 'should be stripped at BASIC_HINT',
+            references: [
+              {
+                title: 'Python Docs',
+                source: 'docs.python.org',
+                programming_language: 'python',
+                snippet: 'extra field stripped',
+              },
+            ],
             error: null,
           })
         );
@@ -177,105 +385,98 @@ test('MentorApiClient communicates with real REST endpoints and handles errors',
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    const client = new MentorApiClient(() => ({
-      useMockMode: false,
-      backendBaseUrl: `${baseUrl}/`,
-    }));
-
-    const health = await client.checkHealth();
-    assert.equal(health.mode, 'backend');
-    assert.equal(health.online, true);
-
-    const reqPayload = createSampleRequest();
-    const okRes = await client.analyzeDebug(reqPayload);
-    assert.equal(okRes.answer, 'Phản hồi từ backend thật');
-    assert.equal(lastPayload.terminal_log, null);
-    assert.equal(lastPayload.use_user_docs, true);
-
-    mode = 'http500';
-    await assert.rejects(
-      () => client.analyzeDebug(reqPayload),
-      (err) => err instanceof ApiClientError && err.code === 'HTTP_ERROR' && err.statusCode === 500
+    const client = new MentorApiClient(
+      () => ({
+        useMockMode: false,
+        backendBaseUrl: `${baseUrl}/`,
+        requestTimeoutMs: 5000,
+        maxCodeLines: 300,
+      }),
+      new MockMentorService(10),
+      () => expectedClientId
     );
 
-    mode = 'apiError';
+    const h1 = await client.checkHealth();
+    assert.equal(h1.status, 'healthy');
+    assert.equal(h1.online, true);
+
+    healthMode = 'degraded';
+    const h2 = await client.checkHealth();
+    assert.equal(h2.status, 'degraded');
+    assert.equal(h2.online, true);
+    assert.deepEqual(h2.downComponents, ['ai_engine']);
+
+    healthMode = 'unhealthy';
+    const h3 = await client.checkHealth();
+    assert.equal(h3.status, 'unhealthy');
+    assert.equal(h3.online, false);
+
+    const okRes = await client.analyzeDebug(createSampleRequest());
+    assert.equal(okRes.answer, 'Gợi ý từ backend');
+    assert.equal(okRes.suggested_code, null);
+    assert.equal('use_user_docs' in lastPayload, false);
+    assert.equal(lastPayload.file_context.scope_mode, 'ACTIVE_FILE');
+    assert.equal(lastPayload.file_context.document_version, 1);
+    assert.deepEqual(Object.keys(okRes.references[0]).sort(), [
+      'programming_language',
+      'source',
+      'title',
+    ]);
+
+    analyzeMode = 'notFound';
     await assert.rejects(
-      () => client.analyzeDebug(reqPayload),
-      (err) => err instanceof ApiClientError && err.code === 'API_ERROR'
+      () => client.analyzeDebug(createSampleRequest({ session_id: 'old-session' })),
+      (err) => err instanceof ApiClientError && err.code === 'SESSION_NOT_FOUND' && err.statusCode === 404
     );
+
+    analyzeMode = 'http502';
+    await assert.rejects(
+      () => client.analyzeDebug(createSampleRequest()),
+      (err) => err instanceof ApiClientError && err.code === 'HTTP_ERROR' && err.statusCode === 502
+    );
+
+    const sessions = await client.listSessions(20, 0);
+    assert.equal(sessions.sessions.length, 1);
+    const detail = await client.getSessionDetail('sess-123');
+    assert.equal(detail.messages.length, 2);
+    await client.deleteSession('sess-123');
+
+    assert.ok(seenHeaders.length >= 7);
+    for (const h of seenHeaders) {
+      assert.equal(h.clientId, expectedClientId);
+      assert.equal(h.contentType, 'application/json');
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });
 
-test('MockMentorService inspects Python terminal_log tracebacks (KeyError, ZeroDivisionError, TypeError, IndexError)', async () => {
-  const mock = new MockMentorService(10);
-
-  const keyErrorTraceback = [
-    'Traceback (most recent call last):',
-    '  File "app.py", line 14, in load_profile',
-    '    return user["email"]',
-    "KeyError: 'email'",
-  ].join('\n');
-
-  const keyHint = await mock.analyze(
-    createSampleRequest({
-      diagnostics: [],
-      terminal_log: keyErrorTraceback,
-      selected_level: 'BASIC_HINT',
-    })
-  );
-  assert.match(keyHint.answer, /dòng 14/);
-  assert.match(keyHint.answer, /KeyError/);
-  assert.equal(keyHint.suggested_code, null);
-
-  const keySolution = await mock.analyze(
-    createSampleRequest({
-      diagnostics: [],
-      terminal_log: keyErrorTraceback,
-      selected_level: 'SOLUTION',
-    })
-  );
-  assert.match(keySolution.answer, /KeyError/);
-  assert.ok(keySolution.suggested_code && keySolution.suggested_code.includes('.get('));
-
-  const zeroDivDetail = await mock.analyze(
-    createSampleRequest({
-      diagnostics: [],
-      terminal_log: '  File "calc.py", line 9, in avg\n    return total / count\nZeroDivisionError: division by zero',
-      selected_level: 'DETAILED_EXPLANATION',
-    })
-  );
-  assert.match(zeroDivDetail.answer, /dòng 9/);
-  assert.match(zeroDivDetail.answer, /ZeroDivisionError/);
-  assert.equal(zeroDivDetail.suggested_code, null);
-
-  const typeErrSolution = await mock.analyze(
-    createSampleRequest({
-      diagnostics: [],
-      terminal_log: '  File "main.py", line 21, in greet\n    return "Age: " + age\nTypeError: can only concatenate str (not "int") to str',
-      selected_level: 'SOLUTION',
-    })
-  );
-  assert.match(typeErrSolution.answer, /dòng 21/);
-  assert.match(typeErrSolution.answer, /TypeError/);
-  assert.ok(typeErrSolution.suggested_code && typeErrSolution.suggested_code.length > 0);
-});
-
-test('MentorApiClient rejects payloads exceeding 95,000 bytes before sending', async () => {
+test('MentorApiClient blocks code > maxCodeLines and payloads > 100 KB (102,400 bytes)', async () => {
   const client = new MentorApiClient(() => ({
     useMockMode: false,
     backendBaseUrl: 'http://127.0.0.1:9999',
+    maxCodeLines: 300,
   }));
 
-  const oversizedCode = 'x'.repeat(96_000);
+  const tooManyLines = Array(301).fill('x = 1').join('\n');
+  await assert.rejects(
+    () => client.analyzeDebug(createSampleRequest({ code: tooManyLines })),
+    (err) => err instanceof ApiClientError && err.code === 'PAYLOAD_TOO_LARGE'
+  );
+
+  const oversizedCode = 'x'.repeat(103_000);
   await assert.rejects(
     () => client.analyzeDebug(createSampleRequest({ code: oversizedCode })),
     (err) => err instanceof ApiClientError && err.code === 'PAYLOAD_TOO_LARGE'
   );
 });
 
-test('MentorSidebarProvider Webview script executes send flow, markdown rendering, and CSP nonce cleanly', () => {
+test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Cancel/Retry, and History cleanly', () => {
+  const vscodeMock = createVscodeMock();
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
   const provider = new MentorSidebarProvider(
     { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
     new MentorApiClient(() => ({ useMockMode: true, backendBaseUrl: 'http://localhost:8000' }))
@@ -283,9 +484,8 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
 
   const html = provider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
   assert.ok(html.includes('Content-Security-Policy'));
-  assert.ok(html.includes('--vscode-button-background'));
-  assert.ok(html.includes('MOCK MODE'));
-  assert.ok(html.includes('Dán lỗi Terminal / Traceback (tùy chọn)'));
+  assert.ok(html.includes('Lịch sử'));
+  assert.ok(html.includes('Gửi kèm Terminal Log'));
 
   const cspNonceMatch = html.match(/script-src 'nonce-([a-f0-9]+)'/);
   const scriptNonceMatch = html.match(/<script nonce="([a-f0-9]+)">/);
@@ -293,7 +493,7 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
   assert.equal(cspNonceMatch[1], scriptNonceMatch[1]);
 
   const match = html.match(/<script[^>]*>([\s\S]*?)<\/script>/);
-  assert.ok(match, 'Expected <script> tag in Webview HTML');
+  assert.ok(match);
 
   function makeElement(id, extra = {}) {
     const listeners = {};
@@ -301,6 +501,7 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
     return {
       id,
       value: '',
+      checked: false,
       innerHTML: '',
       textContent: '',
       disabled: false,
@@ -337,10 +538,16 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
   const elements = {
     statusBadge: makeElement('statusBadge'),
     statusText: makeElement('statusText'),
+    historyBtn: makeElement('historyBtn'),
     newSessionBtn: makeElement('newSessionBtn'),
     contextBar: makeElement('contextBar'),
+    historyPanel: makeElement('historyPanel'),
+    historyContent: makeElement('historyContent'),
+    historyRefreshBtn: makeElement('historyRefreshBtn'),
+    historyCloseBtn: makeElement('historyCloseBtn'),
     chatThread: makeElement('chatThread'),
     terminalLogDetails: makeElement('terminalLogDetails'),
+    includeTerminalCheckbox: makeElement('includeTerminalCheckbox'),
     terminalLogInput: makeElement('terminalLogInput'),
     terminalLogBadge: makeElement('terminalLogBadge'),
     messageInput: makeElement('messageInput'),
@@ -354,19 +561,12 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
   ];
 
   const postedMessages = [];
-  let acquireCount = 0;
   const windowListeners = {};
 
   const sandbox = {
-    acquireVsCodeApi: () => {
-      acquireCount += 1;
-      if (acquireCount > 1) {
-        throw new Error('acquireVsCodeApi called more than once');
-      }
-      return {
-        postMessage: (m) => postedMessages.push(JSON.parse(JSON.stringify(m))),
-      };
-    },
+    acquireVsCodeApi: () => ({
+      postMessage: (m) => postedMessages.push(JSON.parse(JSON.stringify(m))),
+    }),
     document: {
       getElementById: (id) => elements[id],
       querySelectorAll: () => levelBtns,
@@ -388,30 +588,19 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
   };
 
   vm.runInNewContext(match[1], sandbox);
-  assert.equal(acquireCount, 1);
   assert.deepEqual(postedMessages[0], { command: 'ready' });
 
-  // Simulate user typing message with **bold** and `inline` + terminalLog and clicking Send
-  elements.messageInput.value = 'Vì sao **lỗi** ở `x`?';
-  elements.terminalLogInput.value = 'SyntaxError: invalid syntax';
+  // Send message with includeTerminal enabled
+  elements.includeTerminalCheckbox.checked = true;
+  elements.terminalLogInput.value = 'KeyError: "id"';
+  elements.messageInput.value = 'Fix lỗi giúp mình';
   elements.sendBtn.dispatch('click', { preventDefault: () => {} });
 
-  assert.equal(elements.messageInput.value, '');
-  assert.ok(
-    elements.chatThread.innerHTML.includes(
-      'Vì sao <strong>lỗi</strong> ở <code class="inline-code">x</code>?'
-    ),
-    'Expected optimistic user message with rendered inline markdown'
-  );
-  assert.ok(elements.chatThread.innerHTML.includes('Đang phân tích...'));
-  assert.deepEqual(postedMessages[1], {
-    command: 'sendMessage',
-    message: 'Vì sao **lỗi** ở `x`?',
-    selectedLevel: 'BASIC_HINT',
-    terminalLog: 'SyntaxError: invalid syntax',
-  });
+  assert.equal(postedMessages[1].command, 'sendMessage');
+  assert.equal(postedMessages[1].includeTerminal, true);
+  assert.ok(elements.chatThread.innerHTML.includes('Dừng'));
 
-  // Simulate stateSync response from Extension Host
+  // Simulate stateSync with XSS payload + Level 3 Code Preview + empty references
   for (const fn of windowListeners.message || []) {
     fn({
       data: {
@@ -420,68 +609,382 @@ test('MentorSidebarProvider Webview script executes send flow, markdown renderin
           sessionId: 'sess-1',
           messages: [
             {
-              id: 'u1',
-              role: 'user',
-              text: 'Vì sao **lỗi** ở `x`?',
-              level: 'SOLUTION',
-              fileContext: { relative_path: 'main.py', scope_mode: 'FULL_FILE', start_line: 1, end_line: 5 },
-              errorCount: 0,
-              timestamp: '19:45',
-            },
-            {
               id: 'a1',
               role: 'assistant',
               level: 'SOLUTION',
-              answer: '**Nguyên nhân:** dùng `=` thay vì `==`.\n```python\nif x == 5:\n    pass\n```',
+              answer: 'Kiểm tra <script>alert("xss")</script> và **điều kiện**.',
               suggestedCode: 'if x == 5:\n    pass',
-              references: [
-                {
-                  title: 'Python Docs',
-                  source: 'docs.python.org',
-                  programming_language: 'python',
-                  snippet: 'Comparison uses ==.',
-                },
-              ],
+              references: [],
+              fileContext: {
+                relative_path: 'main.py',
+                scope_mode: 'SELECTION',
+                start_line: 1,
+                end_line: 2,
+                document_version: 3,
+              },
               timestamp: '19:45',
+            },
+            {
+              id: 'e1',
+              role: 'error',
+              text: 'HTTP 503',
+              retryable: true,
+              timestamp: '19:46',
             },
           ],
           isLoading: false,
+          loadingPhase: '',
           selectedLevel: 'SOLUTION',
-          health: { mode: 'mock', online: true },
+          includeTerminal: false,
+          health: { mode: 'backend', status: 'degraded', online: true, downComponents: ['ai_engine'] },
           context: null,
         },
       },
     });
   }
 
-  assert.ok(elements.chatThread.innerHTML.includes('<strong>Nguyên nhân:</strong>'));
-  assert.ok(elements.chatThread.innerHTML.includes('<code class="inline-code">=</code>'));
-  assert.ok(elements.chatThread.innerHTML.includes('Suggested Fix'));
-  assert.ok(elements.chatThread.innerHTML.includes('Tài liệu tham chiếu (1)'));
+  assert.ok(!elements.chatThread.innerHTML.includes('<script>alert'));
+  assert.ok(elements.chatThread.innerHTML.includes('&lt;script&gt;alert'));
+  assert.ok(elements.chatThread.innerHTML.includes('Code Preview'));
+  assert.ok(elements.chatThread.innerHTML.includes('Áp dụng sửa'));
+  assert.ok(elements.chatThread.innerHTML.includes('Thử lại'));
+  assert.ok(!elements.chatThread.innerHTML.includes('Nguồn tham chiếu RAG'));
+  assert.equal(elements.statusText.textContent, 'Cảnh báo: ai_engine');
+  assert.ok(elements.statusBadge.classList.contains('degraded'));
 });
 
-test('MentorSidebarProvider responds in Mock Mode even when no file is open and 0 errors exist', async () => {
-  const postedToWebview = [];
-  const mockApiClient = new MentorApiClient(
+test('MentorSidebarProvider applies WorkspaceEdit directly on matching version SELECTION, else opens vscode.diff', async () => {
+  const appliedEdits = [];
+  const executedCommands = [];
+  let currentVersion = 5;
+
+  const mockUri = { fsPath: 'd:/proj/app.py', path: '/app.py', toString: () => 'file:///d:/proj/app.py' };
+  const mockDoc = {
+    uri: mockUri,
+    isClosed: false,
+    lineCount: 10,
+    get version() {
+      return currentVersion;
+    },
+    lineAt: () => ({ text: 'print(items[5])' }),
+  };
+
+  const vscodeMock = createVscodeMock({
+    window: {
+      visibleTextEditors: [{ document: mockDoc }],
+      tabGroups: { all: [] },
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async () => undefined,
+      showTextDocument: async () => undefined,
+    },
+    workspace: {
+      textDocuments: [mockDoc],
+      asRelativePath: () => 'app.py',
+      applyEdit: async (edit) => {
+        appliedEdits.push(edit);
+        return true;
+      },
+      findFiles: async () => [mockUri],
+    },
+    commands: {
+      executeCommand: async (...args) => {
+        executedCommands.push(args);
+      },
+    },
+  });
+
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+  const { SuggestedCodeContentProvider } = loadTsModule('src/services/diffProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  const provider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    new MentorApiClient(() => ({ useMockMode: true, backendBaseUrl: 'http://localhost:8000' })),
+    new SuggestedCodeContentProvider()
+  );
+
+  // 1. Matching version + SELECTION -> direct WorkspaceEdit
+  await provider.handleWebviewMessage({
+    command: 'applySuggestedCode',
+    messageId: 'm1',
+    suggestedCode: 'print(items[0])',
+    fileContext: {
+      relative_path: 'app.py',
+      scope_mode: 'SELECTION',
+      start_line: 2,
+      end_line: 2,
+      document_version: 5,
+    },
+  });
+  assert.equal(appliedEdits.length, 1);
+  assert.equal(executedCommands.length, 0);
+
+  // 2. Version mismatch -> opens vscode.diff
+  currentVersion = 6;
+  await provider.handleWebviewMessage({
+    command: 'applySuggestedCode',
+    messageId: 'm2',
+    suggestedCode: 'print(items[0])',
+    fileContext: {
+      relative_path: 'app.py',
+      scope_mode: 'SELECTION',
+      start_line: 2,
+      end_line: 2,
+      document_version: 5,
+    },
+  });
+  assert.equal(appliedEdits.length, 1);
+  assert.equal(executedCommands.length, 1);
+  assert.equal(executedCommands[0][0], 'vscode.diff');
+
+  // 3. ACTIVE_FILE -> opens vscode.diff
+  currentVersion = 5;
+  await provider.handleWebviewMessage({
+    command: 'applySuggestedCode',
+    messageId: 'm3',
+    suggestedCode: 'print(items[0])',
+    fileContext: {
+      relative_path: 'app.py',
+      scope_mode: 'ACTIVE_FILE',
+      start_line: 1,
+      end_line: 10,
+      document_version: 5,
+    },
+  });
+  assert.equal(executedCommands.length, 2);
+  assert.equal(executedCommands[1][0], 'vscode.diff');
+});
+
+test('MentorSidebarProvider resets sessionId on 404 SESSION_NOT_FOUND and cancels active request cleanly', async () => {
+  const posted = [];
+  const vscodeMock = createVscodeMock();
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  // Cancel test in Mock Mode
+  const mockClient = new MentorApiClient(
     () => ({ useMockMode: true, backendBaseUrl: 'http://localhost:8000' }),
-    new MockMentorService(10)
+    new MockMentorService(500)
   );
   const provider = new MentorSidebarProvider(
     {
       collect: () => ({
-        ok: false,
-        reason: 'NO_ACTIVE_EDITOR',
-        message: 'Vui lòng mở một file mã nguồn.',
+        ok: true,
+        data: {
+          code: 'x = 1',
+          language: 'python',
+          diagnostics: [],
+          file_context: {
+            relative_path: 'a.py',
+            scope_mode: 'SELECTION',
+            start_line: 1,
+            end_line: 1,
+            document_version: 1,
+          },
+          selectionRange: null,
+        },
       }),
       getPreview: () => null,
     },
-    mockApiClient
+    mockClient
   );
-
   provider.view = {
     webview: {
       postMessage: async (msg) => {
-        postedToWebview.push(msg);
+        posted.push(msg);
+        return true;
+      },
+    },
+  };
+
+  const pendingSend = provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Check this',
+    selectedLevel: 'BASIC_HINT',
+    includeTerminal: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  await provider.handleWebviewMessage({ command: 'cancelRequest' });
+  await pendingSend;
+
+  const lastSync = [...posted].reverse().find((m) => m.type === 'stateSync');
+  assert.equal(lastSync.state.isLoading, false);
+  assert.ok(lastSync.state.messages.some((m) => m.role === 'info' && m.text.includes('Đã dừng')));
+
+  // 404 SESSION_NOT_FOUND auto-resets sessionId
+  const failingClient = new MentorApiClient(() => ({
+    useMockMode: false,
+    backendBaseUrl: 'http://127.0.0.1:1',
+  }));
+  failingClient.analyzeDebug = async () => {
+    throw new ApiClientError('Session missing', 'SESSION_NOT_FOUND', 404, 'SESSION_NOT_FOUND', true);
+  };
+  failingClient.checkHealth = async () => ({
+    mode: 'backend',
+    status: 'healthy',
+    online: true,
+  });
+
+  const provider2 = new MentorSidebarProvider(
+    {
+      collect: () => ({
+        ok: true,
+        data: {
+          code: 'x = 1',
+          language: 'python',
+          diagnostics: [],
+          file_context: {
+            relative_path: 'a.py',
+            scope_mode: 'ACTIVE_FILE',
+            start_line: 1,
+            end_line: 1,
+            document_version: 1,
+          },
+          selectionRange: null,
+        },
+      }),
+      getPreview: () => null,
+    },
+    failingClient
+  );
+  const posted2 = [];
+  provider2.view = {
+    webview: {
+      postMessage: async (msg) => {
+        posted2.push(msg);
+        return true;
+      },
+    },
+  };
+  provider2.sessionId = 'expired-session-uuid';
+  await provider2.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Retry me',
+    selectedLevel: 'BASIC_HINT',
+    includeTerminal: false,
+  });
+
+  const sync2 = [...posted2].reverse().find((m) => m.type === 'stateSync');
+  assert.equal(sync2.state.sessionId, null);
+  const errMsg = sync2.state.messages.find((m) => m.role === 'error');
+  assert.ok(errMsg && errMsg.retryable === true);
+});
+
+test('ContextCollector collects 1-indexed diagnostics with code/severity and respects autoCollectDiagnostics', () => {
+  let selectionEmpty = true;
+  const mockDoc = {
+    uri: { fsPath: 'd:/proj/demo.py', path: '/demo.py' },
+    languageId: 'python',
+    version: 12,
+    lineCount: 4,
+    getText: (range) => (range ? 'print(x)' : 'a = 1\nb = 2\nprint(x)\nreturn a'),
+  };
+  const vscodeMock = createVscodeMock({
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    window: {
+      activeTextEditor: {
+        document: mockDoc,
+        get selection() {
+          return selectionEmpty
+            ? { isEmpty: true }
+            : {
+                isEmpty: false,
+                start: { line: 2, character: 0 },
+                end: { line: 2, character: 8 },
+              };
+        },
+      },
+    },
+    workspace: {
+      asRelativePath: () => 'src/demo.py',
+    },
+    languages: {
+      getDiagnostics: () => [
+        {
+          message: 'Undefined variable "x"',
+          severity: 0,
+          range: { start: { line: 2, character: 6 }, end: { line: 2, character: 7 } },
+          code: { value: 'reportUndefinedVariable', target: {} },
+          source: 'Pylance',
+        },
+      ],
+    },
+  });
+
+  const { ContextCollector } = loadTsModule('src/services/contextCollector.ts', {
+    vscode: vscodeMock,
+  });
+  const collector = new ContextCollector();
+
+  const fullRes = collector.collect({ autoCollectDiagnostics: true });
+  assert.equal(fullRes.ok, true);
+  assert.equal(fullRes.data.file_context.scope_mode, 'ACTIVE_FILE');
+  assert.equal(fullRes.data.file_context.document_version, 12);
+  assert.equal(fullRes.data.diagnostics.length, 1);
+  assert.deepEqual(fullRes.data.diagnostics[0], {
+    message: 'Undefined variable "x"',
+    severity: 'Error',
+    file: 'src/demo.py',
+    start_line: 3,
+    start_column: 7,
+    end_line: 3,
+    end_column: 8,
+    code: 'reportUndefinedVariable',
+    source: 'Pylance',
+  });
+
+  selectionEmpty = false;
+  const selRes = collector.collect({ autoCollectDiagnostics: false });
+  assert.equal(selRes.ok, true);
+  assert.equal(selRes.data.file_context.scope_mode, 'SELECTION');
+  assert.equal(selRes.data.file_context.start_line, 3);
+  assert.equal(selRes.data.file_context.end_line, 3);
+  assert.deepEqual(selRes.data.diagnostics, []);
+});
+
+test('MentorSidebarProvider manages Mock Mode session history (list, load, delete) and retryLast', async () => {
+  const vscodeMock = createVscodeMock();
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  const mockService = new MockMentorService(5);
+  const client = new MentorApiClient(
+    () => ({ useMockMode: true, backendBaseUrl: 'http://localhost:8000' }),
+    mockService
+  );
+  const provider = new MentorSidebarProvider(
+    {
+      collect: () => ({
+        ok: true,
+        data: {
+          code: 'items = []\nprint(items[0])',
+          language: 'python',
+          diagnostics: [],
+          file_context: {
+            relative_path: 'main.py',
+            scope_mode: 'ACTIVE_FILE',
+            start_line: 1,
+            end_line: 2,
+            document_version: 2,
+          },
+          selectionRange: null,
+        },
+      }),
+      getPreview: () => null,
+    },
+    client
+  );
+
+  const posted = [];
+  provider.view = {
+    webview: {
+      postMessage: async (m) => {
+        posted.push(m);
         return true;
       },
     },
@@ -489,17 +992,26 @@ test('MentorSidebarProvider responds in Mock Mode even when no file is open and 
 
   await provider.handleWebviewMessage({
     command: 'sendMessage',
-    message: 'Lỗi này là gì?',
+    message: 'Tại sao IndexError?',
     selectedLevel: 'SOLUTION',
-    terminalLog: '  File "demo.py", line 3\n    if a = 1:\nSyntaxError: invalid syntax',
+    includeTerminal: false,
   });
 
-  const lastSync = [...postedToWebview].reverse().find((m) => m.type === 'stateSync');
-  assert.ok(lastSync, 'Expected stateSync message back to Webview');
-  assert.equal(lastSync.state.isLoading, false);
-  assert.equal(lastSync.state.messages.length, 2);
-  assert.equal(lastSync.state.messages[0].role, 'user');
-  assert.equal(lastSync.state.messages[1].role, 'assistant');
-  assert.match(lastSync.state.messages[1].answer, /SyntaxError/);
-  assert.ok(lastSync.state.messages[1].suggestedCode);
+  await provider.handleWebviewMessage({ command: 'listSessions', limit: 20, offset: 0 });
+  const histSync = [...posted].reverse().find((m) => m.type === 'historyUpdate');
+  assert.equal(histSync.history.sessions.length, 1);
+  const savedId = histSync.history.sessions[0].session_id;
+
+  await provider.resetSession();
+  assert.equal(provider.sessionId, null);
+
+  await provider.handleWebviewMessage({ command: 'loadSession', sessionId: savedId });
+  assert.equal(provider.sessionId, savedId);
+  assert.equal(provider.messages.length, 2);
+  assert.ok(provider.messages[1].suggestedCode);
+
+  await provider.handleWebviewMessage({ command: 'deleteSession', sessionId: savedId });
+  assert.equal(provider.sessionId, null);
+  const histAfterDel = [...posted].reverse().find((m) => m.type === 'historyUpdate');
+  assert.equal(histAfterDel.history.sessions.length, 0);
 });

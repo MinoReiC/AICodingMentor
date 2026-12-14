@@ -1,9 +1,13 @@
 import { randomUUID } from 'crypto';
 import {
   AnalyzeDebugRequest,
-  AnalyzeDebugResponse,
+  DebugAnalyzeResponse,
   DiagnosticItem,
   ReferenceItem,
+  SessionDetailResponse,
+  SessionHistoryMessage,
+  SessionListResponse,
+  SessionSummary,
 } from '../types/contract';
 
 type IssueKind =
@@ -36,20 +40,35 @@ interface AnalysisInsight {
   isPythonTraceback: boolean;
 }
 
+interface StoredMockSession {
+  session_id: string;
+  title: string;
+  language: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  messages: SessionHistoryMessage[];
+}
+
 const DEFAULT_MOCK_DELAY_MS = 800;
 
 /**
  * Local mock implementation of the Mentor Orchestrator for standalone POC testing.
+ * Supports 3 pedagogical levels, AbortSignal cancellation, and in-memory session history.
  */
 export class MockMentorService {
   private readonly delayMs: number;
+  private readonly sessions = new Map<string, StoredMockSession>();
 
   constructor(delayMs: number = DEFAULT_MOCK_DELAY_MS) {
     this.delayMs = delayMs;
   }
 
-  public async analyze(request: AnalyzeDebugRequest): Promise<AnalyzeDebugResponse> {
-    await this.sleep(this.delayMs);
+  public async analyze(
+    request: AnalyzeDebugRequest,
+    signal?: AbortSignal
+  ): Promise<DebugAnalyzeResponse> {
+    await this.sleep(this.delayMs, signal);
 
     const sessionId = request.session_id ?? randomUUID();
     const insight = this.inspectContext(request);
@@ -59,8 +78,9 @@ export class MockMentorService {
       insight.isPythonTraceback
     );
 
+    let response: DebugAnalyzeResponse;
     if (request.selected_level === 'BASIC_HINT') {
-      return {
+      response = {
         request_id: request.request_id,
         session_id: sessionId,
         status: 'success',
@@ -70,10 +90,8 @@ export class MockMentorService {
         references: [],
         error: null,
       };
-    }
-
-    if (request.selected_level === 'DETAILED_EXPLANATION') {
-      return {
+    } else if (request.selected_level === 'DETAILED_EXPLANATION') {
+      response = {
         request_id: request.request_id,
         session_id: sessionId,
         status: 'success',
@@ -83,18 +101,120 @@ export class MockMentorService {
         references,
         error: null,
       };
+    } else {
+      response = {
+        request_id: request.request_id,
+        session_id: sessionId,
+        status: 'success',
+        level: 'SOLUTION',
+        answer: this.buildSolutionExplanation(request, insight),
+        suggested_code: this.buildSuggestedCode(request, insight),
+        references,
+        error: null,
+      };
     }
 
+    this.recordTurnInMemory(request, response);
+    return response;
+  }
+
+  public async listSessions(
+    limit: number = 20,
+    offset: number = 0
+  ): Promise<SessionListResponse> {
+    const sorted = Array.from(this.sessions.values()).sort((a, b) =>
+      b.updated_at.localeCompare(a.updated_at)
+    );
+    const sliced = sorted.slice(offset, offset + limit);
+    const summaries: SessionSummary[] = sliced.map((s) => ({
+      session_id: s.session_id,
+      title: s.title,
+      language: s.language,
+      status: s.status,
+      created_at: s.created_at,
+      updated_at: s.updated_at,
+      message_count: s.messages.length,
+    }));
+
     return {
-      request_id: request.request_id,
-      session_id: sessionId,
-      status: 'success',
-      level: 'SOLUTION',
-      answer: this.buildSolutionExplanation(request, insight),
-      suggested_code: this.buildSuggestedCode(request, insight),
-      references,
-      error: null,
+      sessions: summaries,
+      total: sorted.length,
+      limit,
+      offset,
     };
+  }
+
+  public async getSessionDetail(sessionId: string): Promise<SessionDetailResponse | null> {
+    const found = this.sessions.get(sessionId);
+    if (!found) {
+      return null;
+    }
+    return {
+      session_id: found.session_id,
+      title: found.title,
+      language: found.language,
+      status: found.status,
+      created_at: found.created_at,
+      updated_at: found.updated_at,
+      messages: found.messages.map((m) => ({
+        ...m,
+        references: m.references ? m.references.map((r) => ({ ...r })) : undefined,
+      })),
+    };
+  }
+
+  public async deleteSession(sessionId: string): Promise<boolean> {
+    return this.sessions.delete(sessionId);
+  }
+
+  private recordTurnInMemory(
+    request: AnalyzeDebugRequest,
+    response: DebugAnalyzeResponse
+  ): void {
+    const now = new Date().toISOString();
+    let session = this.sessions.get(response.session_id);
+    if (!session) {
+      const fileName =
+        request.file_context.relative_path &&
+        request.file_context.relative_path !== '(chưa mở file)'
+          ? request.file_context.relative_path
+          : 'Debug Session';
+      const titleSource = request.message.trim() || fileName;
+      const title =
+        titleSource.length > 60 ? `${titleSource.slice(0, 57)}...` : titleSource;
+      session = {
+        session_id: response.session_id,
+        title,
+        language: request.language || 'plaintext',
+        status: 'active',
+        created_at: now,
+        updated_at: now,
+        messages: [],
+      };
+      this.sessions.set(response.session_id, session);
+    }
+
+    session.updated_at = now;
+    session.messages.push(
+      {
+        message_id: randomUUID(),
+        role: 'user',
+        level: request.selected_level,
+        content: request.message,
+        file_context: { ...request.file_context },
+        created_at: now,
+      },
+      {
+        message_id: randomUUID(),
+        role: 'assistant',
+        level: response.level,
+        content: response.answer,
+        suggested_code: response.suggested_code,
+        references: response.references.map((r) => ({ ...r })),
+        file_context: { ...request.file_context },
+        created_at: now,
+      }
+    );
   }
 
   private parseTerminalTraceback(terminalLog: string | null): TracebackInfo | null {
@@ -437,7 +557,7 @@ export class MockMentorService {
         : insight.tracebackFile || 'file đang kiểm tra';
     return (
       `${detailed}\n\n` +
-      `**Đề xuất sửa lỗi:** Mình đã chuẩn bị đoạn code minh họa cách khắc phục ở khung **Suggested Fix** bên dưới để bạn đối chiếu và áp dụng vào \`${effectivePath}\`.`
+      `**Đề xuất sửa lỗi:** Mình đã chuẩn bị đoạn code minh họa cách khắc phục ở khung **Code Preview** bên dưới để bạn xem trước, sao chép hoặc áp dụng vào \`${effectivePath}\`.`
     );
   }
 
@@ -611,13 +731,11 @@ export class MockMentorService {
             title: 'Python 3.12 Built-in Types — Sequence Indexing',
             source: 'docs.python.org/3/library/stdtypes.html',
             programming_language: 'python',
-            snippet: 'Sequence indices run from 0 to len(s) - 1; accessing out of range raises IndexError.',
           },
           {
             title: 'Python Tutorial — Errors and Exceptions',
             source: 'docs.python.org/3/tutorial/errors.html',
             programming_language: 'python',
-            snippet: 'Use try/except or explicit bounds checks before indexing dynamic collections.',
           },
         ];
       }
@@ -627,7 +745,6 @@ export class MockMentorService {
             title: 'Python 3.12 Built-in Types — Mapping Types (dict.get)',
             source: 'docs.python.org/3/library/stdtypes.html#dict.get',
             programming_language: 'python',
-            snippet: 'd.get(key, default) returns the value for key if key is in the dictionary, else default, so KeyError is never raised.',
           },
         ];
       }
@@ -637,7 +754,6 @@ export class MockMentorService {
             title: 'Python 3.12 Built-in Exceptions — ZeroDivisionError',
             source: 'docs.python.org/3/library/exceptions.html#ZeroDivisionError',
             programming_language: 'python',
-            snippet: 'Raised when the second argument of a division or modulo operation is zero.',
           },
         ];
       }
@@ -647,7 +763,6 @@ export class MockMentorService {
             title: 'Python 3.12 Built-in Exceptions — TypeError',
             source: 'docs.python.org/3/library/exceptions.html#TypeError',
             programming_language: 'python',
-            snippet: 'Raised when an operation or function is applied to an object of inappropriate type.',
           },
         ];
       }
@@ -656,7 +771,6 @@ export class MockMentorService {
           title: 'Python 3.12 Built-in Exceptions',
           source: 'docs.python.org/3/library/exceptions.html',
           programming_language: 'python',
-          snippet: 'Built-in exception hierarchy for IndexError, KeyError, TypeError, ValueError, and ZeroDivisionError.',
         },
       ];
     }
@@ -667,13 +781,11 @@ export class MockMentorService {
           title: 'MDN Web Docs — JavaScript Error Reference',
           source: 'developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Errors',
           programming_language: lang,
-          snippet: 'Verify nullability, array bounds, and variable scope before property access or invocation.',
         },
         {
           title: 'TypeScript Handbook — Narrowing',
           source: 'www.typescriptlang.org/docs/handbook/2/narrowing.html',
           programming_language: 'typescript',
-          snippet: 'Use truthiness, equality, or typeof type guards to narrow union types safely.',
         },
       ];
     }
@@ -683,12 +795,31 @@ export class MockMentorService {
         title: `Guided Debugging Best Practices (${language})`,
         source: 'mentor-kb/debugging-fundamentals',
         programming_language: language,
-        snippet: 'Validate preconditions, boundary indices, and non-null invariants at function entry points.',
       },
     ];
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      return Promise.reject(err);
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+
+      const onAbort = () => {
+        clearTimeout(timer);
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
