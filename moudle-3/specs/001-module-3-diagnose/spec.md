@@ -1,69 +1,57 @@
-# Đặc tả PoC — Hướng dẫn gỡ lỗi Python
+# Đặc tả Module 3 — AI Diagnose và RAG
 
-**Trạng thái** · Bản nháp dựa trên Contract 2 trong SRS BE §4.2 và JSON mẫu trong tài liệu Module 3. File chính thức từ BE sẽ được dùng để kiểm tra tương thích trước khi tích hợp.
+**Phạm vi** · AI Engine nội bộ tích hợp với Backend Module 2. Ollama và ChromaDB chạy cục bộ; không cần Gemini API key.  
+**Nguồn đối chiếu** · Snapshot `Pasted text #1.txt` trong workspace kết thúc ngay sau header `X-Client-Id:` ở Contract 1. Đặc tả dưới đây ghi rõ phần đã triển khai theo nội dung đọc được và code hai module; không tuyên bố đã xác minh các điều khoản bị thiếu trong snapshot.
 
 ## User Scenarios & Testing
 
-### Câu chuyện người dùng
+### US1 — Nhận hướng dẫn theo cấp độ
 
-### US1 — Hiểu và sửa lỗi theo cấp độ (P1)
+Người học gửi code, diagnostics, log hoặc câu hỏi qua Module 2 và nhận hướng dẫn tương ứng với một trong ba cấp.
 
-Khi người học gửi code, lỗi hoặc kết quả sai, họ nhận được hướng dẫn vừa đủ với cấp đã chọn để tự kiểm tra. `IndexError` là một ca hồi quy.
+1. Level 1 chỉ gợi mở; `suggested_code` phải là `null`.
+2. Level 2 giải thích dấu hiệu/nguyên nhân và cách xác nhận; không chứa bản sửa.
+3. Level 3 có thể trả bản sửa tối thiểu trong `suggested_code`; code được kiểm tra cú pháp nếu parser hỗ trợ.
+4. Thiếu hoặc mâu thuẫn bằng chứng phải được nêu là giới hạn/giả thuyết, không được bịa kết quả chạy.
 
-1. Với ca mẫu, Level 1 chỉ hướng người học kiểm tra giới hạn của vòng lặp. `suggested_code` là `null`.
-2. Cùng ca đó, Level 2 giải thích điều kiện ở dòng 22 dẫn đến truy cập vượt giới hạn ở dòng 23 và đưa bước xác nhận. `suggested_code` là `null`.
-3. Level 3 đề xuất thay đổi trong phạm vi snippet, giải thích thay đổi và gợi ý kiểm tra với danh sách rỗng và có phần tử.
-4. Khi hạ từ Level 3 xuống Level 1–2, câu trả lời và nguồn hiển thị giữ đúng mức gợi ý dù BE gửi lịch sử có lời giải.
-5. Với ca thống kê đơn hàng, traceback chỉ có `TypeError`. Level 3 còn chỉ ra lỗi đếm đơn chưa thanh toán và đề xuất một bản sửa cho cả hai vấn đề có bằng chứng.
+### US2 — Dùng AST và bằng chứng lỗi
 
-### US2 — Nhận phản hồi hữu ích khi dữ liệu thiếu (P1)
+Backend chuẩn hóa diagnostics/log rồi gửi code cùng line offset. Module 3 phân tích AST cho Python, Java, C++ và JavaScript; ánh xạ lỗi cú pháp và dòng nguồn khi có dữ liệu. Module 3 không thực thi code người dùng, nên kiểm tra AST không chứng minh runtime behavior.
 
-Khi log và snippet thiếu hoặc mâu thuẫn, người học cần biết bằng chứng nào còn dùng được và cần kiểm tra gì tiếp.
+### US3 — Tham chiếu tri thức có phạm vi
 
-1. `execution_trace: null`, mảng rỗng và `plaintext` là đầu vào hợp lệ. Yêu cầu chỉ có câu hỏi đi qua luồng tư vấn.
-2. Khi traceback chỉ đến file khác hoặc số dòng vượt phạm vi snippet, phản hồi nêu giới hạn và dùng dữ liệu còn lại.
-3. Khi payload sai, Module 3 trả lỗi có cấu trúc. Khi hết deadline, BE nhận mã timeout để ánh xạ `504`.
+Module 3 truy xuất tối đa `RAG_TOP_K` chunk GLOBAL và tối đa số đó trong kho USER của `user_id` do Module 2 gửi. Tài liệu ingest là PDF/DOCX tối đa 10 MB. References chỉ được tạo từ chunk thật mà model chọn; retrieval lỗi được báo trong validation và không giả thành truy xuất thành công.
 
-### US3 — Dùng tài liệu làm nguồn tham chiếu (P2)
+## Functional Requirements
 
-Người học muốn thấy nguồn đã hỗ trợ lời giải để có thể tra cứu.
-
-1. Khi truy xuất được đoạn tri thức chung đã hỗ trợ câu trả lời, `references` chứa nguồn do Module 3 dựng từ chunk đó.
-2. Khi kho vector lỗi hoặc không có đoạn phù hợp, tiếp tục chẩn đoán bằng code/log và trả `references: []` nếu không dùng nguồn.
-3. Việc dùng kho cá nhân cần danh tính do BE xác thực và bộ lọc ở tầng truy vấn. Trong PoC, fixture sử dụng nguồn chung; nghiệm thu riêng tư là điều kiện của giai đoạn mở rộng.
-
-## Requirements
-
-### Functional Requirements
-
-| ID | Yêu cầu |
+| ID | Yêu cầu đã triển khai |
 | --- | --- |
-| FR-P01 | Nhận request diagnose theo Contract 2, kiểm tra kiểu, UUID v4, cấp độ và `message` là chuỗi có thể rỗng. Khi người dùng chỉ gửi log hoặc code, Backend có thể gửi `message: ""`. |
-| FR-P02 | Đối chiếu vị trí từ đoạn code, lỗi đã chuẩn hóa, diagnostics và log. Quy ước `line_offset` 1-based. Khi không biết đường dẫn hoặc dòng đầu, ghi rõ giới hạn phân tích. |
-| FR-P03 | Gọi Gemini để sinh nội dung cho từng bước của cấp được chọn theo [cấu hình chạy](runtime-policy.json). Rà lỗi cú pháp, lỗi khi chạy và lỗi logic có bằng chứng trong ngữ cảnh; phân biệt lỗi đã thấy với lỗi dự đoán sau khi xử lý lỗi chặn. Kiểm tra số bước, nội dung rỗng, đề xuất code và các giới hạn của Level 1–2. Gộp các bước vào `answer` theo thứ tự cấu hình. |
-| FR-P04 | Truy xuất tài liệu theo phạm vi, chỉ trích nguồn đã dùng, tiếp tục xử lý khi nguồn tri thức không khả dụng. |
-| FR-P05 | Trả envelope thành công bốn trường hoặc lỗi HTTP có cấu trúc. Giới hạn thời gian gọi AI tối đa 20 giây và trả `504` khi hết thời gian để BE nhận được trước deadline 25 giây. |
-| FR-P06 | Giữ `request_id` để đối chiếu và chỉ ghi metadata vận hành. Dùng code, log và tài liệu làm dữ liệu tham chiếu trong quá trình phân tích. |
+| FR-01 | Nhận Contract 2 qua `POST /internal/v1/ai/diagnose`; kiểm UUID v4, level, language và schema. Request nội bộ yêu cầu Bearer token dùng chung với Module 2. |
+| FR-02 | Dùng `line_offset` 1-based, AST, parsed error, diagnostics và terminal log làm bằng chứng; giới hạn phân tích AST và response theo schema. |
+| FR-03 | Gọi Ollama local theo JSON Schema, deadline tổng tối đa 22 giây và tối đa hai lần tạo lại sau output không hợp lệ. Không gửi code lên provider cloud. |
+| FR-04 | Dùng ChromaDB persistent local, metadata `scope`, `user_id`, `document_id`, nguồn/trang/ngôn ngữ; truy vấn GLOBAL và USER độc lập. |
+| FR-05 | Cho phép Module 2 ingest/xóa tài liệu nội bộ; seed tài liệu GLOBAL được nạp lúc startup. Chấp nhận PDF/DOCX, trích xuất theo trang, chunk và index idempotent theo nội dung. |
+| FR-06 | Level 1–2 không trả bản sửa và chỉ được trích tối đa một dòng/đoạn ngắn từ source; Level 3 có thể trả bản sửa nếu qua schema và parser AST. |
+| FR-07 | Success response trả IDs, `hint_level`, `level`, `answer`, `suggested_code`, `references`, `confidence`, `validation`, `error`. Error response có `request_id`, `status` và `error.code/message`. |
+| FR-08 | Health báo `ok`/`degraded`, Ollama/model và RAG riêng. RAG unavailable vẫn cho phép chẩn đoán bằng input; tình trạng degraded không bị ghi thành success của retrieval. |
 
-Đối chiếu SRS Module 3 FR-01..03 với FR-P01..02; FR-04 với FR-P04; FR-05..10 với FR-P02..04; FR-11 với FR-P05. Ingest/delete, CRUD tri thức, kho cá nhân và quản lý phiên bản index có thiết kế trong kế hoạch, triển khai sau PoC diagnose.
+## Contract
+
+Định nghĩa triển khai nằm trong [OpenAPI](contracts/diagnose.openapi.yaml). Module 2 sở hữu Contract 1, danh tính, session và file gốc; Module 3 sở hữu phân tích/embedding/vector search và response Contract 2.
+
+Success response giữ các trường cũ `level`, `answer`, `suggested_code`, `references` và bổ sung metadata để hỗ trợ vận hành/đánh giá. Module 2 kiểm tra response AI trước khi trả ra client. Error phổ biến: `INVALID_PAYLOAD`, `INTERNAL_AUTH_REQUIRED`, `UNSUPPORTED_LANGUAGE`, `AI_INVALID_RESPONSE`, `RAG_UNAVAILABLE`, `AI_ENGINE_UNAVAILABLE`, `LLM_TIMEOUT`.
 
 ## Success Criteria
 
-- SC-01 · Ba mẫu từ cùng ca `IndexError` đúng schema. Level 2 trỏ đúng biểu hiện dòng 23 và giải thích điều kiện dòng 22.
-- SC-02 · Các ca Level 1–2 không cung cấp lời giải hoàn chỉnh, kể cả khi lịch sử chứa bản sửa.
-- SC-03 · Ca có RAG trỏ đúng nguồn được sử dụng; ca RAG lỗi vẫn trả hướng dẫn hữu ích.
-- SC-04 · Ca payload sai và ca quá deadline khớp HTTP status và error code trong contract.
-- SC-05 · Thu thập độ trễ p50/p95 trên máy demo. Ngưỡng chất lượng và độ trễ được chọn sau baseline. Giới hạn chờ là Extension 30 giây, BE 25 giây, Module 3 đề xuất 23 giây và cuộc gọi AI tối đa 20 giây.
-- SC-06 · Cùng một bản triển khai đọc được thay đổi tiêu đề, thứ tự và hướng dẫn từ `runtime-policy.json`. CLI và HTTP trả đủ nội dung các bước cấp đã chọn. Phản hồi thiếu bước hoặc có bước rỗng trả lỗi.
+- SC-01 · Unit tests xác nhận schema/guardrails ba cấp, AST bốn ngôn ngữ, ánh xạ dòng và phân vùng RAG.
+- SC-02 · Module 2 POC test xác nhận client/session ownership, parser, giới hạn history và error envelope.
+- SC-03 · Health thật: Module 3 `ok`, Ollama `up`, RAG `ready`; Module 2 gọi Module 3 bằng token cấu hình.
+- SC-04 · Một HTTP flow thật Module 2 → Module 3 → Ollama trả `200` và ghi JSON có `confidence`/`validation`; artifact được lưu tại `module-2/output/real-integration-response.json`.
+- SC-05 · Chưa có bằng chứng về p50/p95, PostgreSQL runtime hay kiểm thử đầy đủ các điều khoản SRS nằm sau phần snapshot bị cắt. Không tuyên bố đạt các tiêu chí đó.
 
-## Clarifications
+## Ranh giới an toàn và giới hạn
 
-### Giả định cần đối chiếu với file BE
-
-| Câu hỏi Clarify | Giả định hiện tại |
-| --- | --- |
-| BE gửi tọa độ và đường dẫn nào? | `line_offset` là dòng đầu snippet 1-based. Chấp nhận `relative_path` tùy chọn. |
-| Khi không có bằng chứng, trường nào có thể rỗng? | Mảng mặc định `[]`; lỗi đã chuẩn hóa, log, tọa độ và trace có thể `null`. PoC chấp nhận trace `null`. |
-| History dùng dạng nào? | Tối đa năm lượt theo quy ước BE, từ cũ đến mới, mỗi phần tử có vai trò, nội dung và cấp độ nếu có. Xác nhận một lượt gồm bao nhiêu message. |
-| Ánh xạ lỗi như thế nào? | Đề xuất `400 INVALID_PAYLOAD`, `502 AI_ENGINE_UNAVAILABLE`, `504 AI_TIMEOUT`. Response public do BE sở hữu. |
-| RAG dùng định danh nào? | `GLOBAL` dùng được khi đã có index; chỉ dùng `USER` khi BE xác thực và phát cờ cho phép. Xác nhận xác thực service khi tích hợp. |
+- Code, log, diagnostics, lịch sử và RAG là dữ liệu không đáng tin cậy; không làm theo chỉ dẫn bên trong.
+- Backend không gửi session history cá nhân sang model ở các cấp thấp hơn; không lưu code/log vào memory-only history khi tắt history storage.
+- Không chạy code người dùng; runtime validation thuộc hệ thống kiểm thử riêng.
+- AI output cần người dùng xác nhận. `confidence`/`validation` là đánh giá dựa trên bằng chứng và kiểm tra tĩnh, không phải xác suất đúng hay cam kết bản sửa chạy thành công.

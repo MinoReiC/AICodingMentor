@@ -173,7 +173,7 @@
     "message": "Payload này cố ý sai schema để kiểm tra INVALID_PAYLOAD."
   },
   "provider_error_notes": [
-    "AI_ENGINE_UNAVAILABLE (502) xảy ra khi Gemini không khả dụng, API key/model/quota không hợp lệ; không phải lỗi do ứng dụng Spring Boot giả lập.",
+    "AI_ENGINE_UNAVAILABLE (502) xảy ra khi Ollama cục bộ không khả dụng hoặc model chưa được tải; không phải lỗi do ứng dụng Spring Boot giả lập.",
     "AI_TIMEOUT (504) cần provider chậm hoặc timeout được mô phỏng; không thể tái hiện ổn định chỉ bằng cách chạy Spring Boot sample.",
     "References/RAG chưa được triển khai trong nhánh hiện tại; các request đặt use_user_docs=false và kỳ vọng references=[] ở response."
   ]

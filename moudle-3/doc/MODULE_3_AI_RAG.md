@@ -117,7 +117,7 @@ Ví dụ theo SRS BE §4.2, bổ sung `relative_path` để nối snippet với 
 1. Extension gửi log và câu hỏi nếu người dùng có nhập. Backend kiểm tra và che đường dẫn máy cá nhân, chuỗi kết nối, token hoặc mật khẩu. Giữ nguyên mã lỗi, stack frame liên quan và chuỗi `cause`.
 2. Backend tự đặt `request_id` và `session_id` theo UUID v4, lấy `hint_level` từ UI và dùng mặc định của sản phẩm nếu UI chưa chọn. Nếu câu hỏi trống, gửi `message: ""`.
 3. Backend lưu log đã lọc vào `terminal_log`. Có thể dùng parser hoặc AI để trích `language`, `relative_path` và `parsed_error` gồm `error_category`, `error_type`, `error_message`, `error_line`. Kiểm tra thông tin trích xuất với log và để `null` khi chưa xác định. `code_snippet` và `line_offset` có thể để `null` nếu chỉ có log.
-4. Backend kiểm tra JSON rồi gửi đến `POST /internal/v1/ai/diagnose`. Module 3 dùng cấu hình Spec Kit để Gemini sinh hướng dẫn. Ca Prisma cần giữ cả lỗi pool `45028` và nguyên nhân lồng `45044` về khóa RSA. [Cách tạo request từ log](../README.md)
+4. Backend kiểm tra JSON rồi gửi đến `POST /internal/v1/ai/diagnose`. Module 3 dùng cấu hình Spec Kit và Ollama chạy cục bộ để sinh hướng dẫn; ChromaDB/RAG trong tài liệu này vẫn là thiết kế, chưa có trong runtime hiện tại. Ca Prisma cần giữ cả lỗi pool `45028` và nguyên nhân lồng `45044` về khóa RSA. [Cách tạo request từ log](../README.md)
 
 ### 3.2. Module 3 trả BE — HTTP 200
 

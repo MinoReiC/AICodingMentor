@@ -42,7 +42,7 @@ if (!(Test-Path -LiteralPath .\.env)) { Copy-Item .\.env.example .\.env }
 notepad .\.env
 ```
 
-Đặt `GEMINI_API_KEY` trong `.env`. Không commit hoặc gửi key này cho người khác. Cài Python 3.12 và dependency bằng bootstrap của repo:
+Khởi động Ollama cục bộ và tải model theo hướng dẫn tại [`moudle-3/README.md`](../../../README.md). Không cần API key. Cài Python 3.12 và dependency bằng bootstrap của repo:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
@@ -107,7 +107,7 @@ API nhận request tại `/internal/v1/ai/diagnose`; endpoint kiểm tra tình t
 
 ## Giới hạn quan trọng của nhánh `main`
 
-- Module 3 gửi mã Java và ngữ cảnh đã cung cấp cho Gemini; nó không biên dịch hay chạy mã Java. Trace và `parsed_error` trong các fixture được điền sẵn. Khi tích hợp thật, runtime của client/Backend phải cung cấp chúng.
+- Module 3 gửi mã Java và ngữ cảnh đã cung cấp đến Ollama cục bộ; nó không biên dịch hay chạy mã Java. Trace và `parsed_error` trong các fixture được điền sẵn. Khi tích hợp thật, runtime của client/Backend phải cung cấp chúng.
 - Trường `language` được gửi cho AI nhưng hiện chưa có bộ phân tích AST dành riêng cho Java.
 - `app/diagnosis.py` hiện trả `references=[]`; nhánh này chưa triển khai truy xuất ChromaDB/RAG dù tên dự án có nhắc đến RAG.
 - Runtime policy cho phép đề xuất code ở Level 3. Nó không kiểm tra riêng xem message có yêu cầu sửa hay không.

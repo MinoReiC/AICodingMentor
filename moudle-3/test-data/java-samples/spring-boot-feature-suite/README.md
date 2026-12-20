@@ -45,8 +45,8 @@ POST http://127.0.0.1:8001/internal/v1/ai/diagnose
 Content-Type: application/json
 ```
 
-Ba request `spring-boot-nullpointer.level-1.json`, `spring-boot-nullpointer.level-2.json` và `spring-boot-nullpointer.level-3.json` kiểm tra riêng quy tắc từng cấp. Fixture bổ sung kiểm tra lỗi Java khác nhau, dữ liệu trace, diagnostics và lịch sử. Muốn nhận câu trả lời từ Gemini, cấu hình `GEMINI_API_KEY` cho Module 3; Spring Boot sample không gọi Gemini.
+Ba request `spring-boot-nullpointer.level-1.json`, `spring-boot-nullpointer.level-2.json` và `spring-boot-nullpointer.level-3.json` kiểm tra riêng quy tắc từng cấp. Fixture bổ sung kiểm tra lỗi Java khác nhau, dữ liệu trace, diagnostics và lịch sử. Muốn nhận câu trả lời từ Ollama, khởi động model cục bộ theo [`moudle-3/README.md`](../../../README.md); Spring Boot sample không gọi Ollama.
 
 ## Giới hạn phạm vi
 
-Module 3 hiện chỉ nhận code/log/trace rồi yêu cầu Gemini tạo hướng dẫn. Nó không chạy hay biên dịch Java, chưa triển khai RAG/ChromaDB, và chưa có API batch. Endpoint `/api/test/*` thuộc ứng dụng giả lập này, không phải endpoint Module 3. Log JSON được tạo từ các tình huống tái hiện khi khởi động, giúp chia sẻ cùng bộ bằng chứng cho người kiểm thử.
+Module 3 hiện chỉ nhận code/log/trace rồi yêu cầu Ollama cục bộ tạo hướng dẫn. Nó không chạy hay biên dịch Java, chưa triển khai RAG/ChromaDB, và chưa có API batch. Endpoint `/api/test/*` thuộc ứng dụng giả lập này, không phải endpoint Module 3. Log JSON được tạo từ các tình huống tái hiện khi khởi động, giúp chia sẻ cùng bộ bằng chứng cho người kiểm thử.

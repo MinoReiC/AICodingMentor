@@ -1,12 +1,51 @@
-# AI Coding Mentor — HKDN
+# AI Coding Mentor for Guided Debugging and Error Explanation
 
-Module 3 nằm trong [`moudle-3/`](moudle-3/README.md). Sau khi clone repo, vào thư mục này để setup, chạy API cho Backend hoặc mở Spec Kit trong Codex.
+Hệ thống hoàn chỉnh gồm 3 module kết nối end-to-end:
+- **Module 1 ([`module-1/`](module-1/README.md))**: VS Code Extension Client (Sidebar chat 3 cấp độ, thu thập ngữ cảnh/diagnostics, sanitize terminal log, Diff/Apply an toàn theo `document_version`, quản lý lịch sử session).
+- **Module 2 ([`module-2/`](module-2/INTEGRATION.md))**: Backend Orchestrator & Knowledge Gateway (FastAPI, PostgreSQL + SQLite fallback, phân quyền theo `X-Client-Id`, ingest PDF/DOCX, guardrails & ánh xạ lỗi SRS).
+- **Module 3 ([`moudle-3/`](moudle-3/README.md))**: AI & RAG Engine (FastAPI nội bộ, AST Tree-sitter cho Python/Java/C++/JavaScript, ChromaDB + `all-MiniLM-L6-v2` + hybrid rerank, Ollama local `qwen2.5-coder:3b`).
+
+## 1. Khởi chạy toàn bộ hệ thống với Docker Compose
+
+Đảm bảo Docker Desktop và Ollama local (cổng `11435` hoặc `11434`, có model `qwen2.5-coder:3b`) đang chạy, sau đó tại thư mục gốc:
 
 ```powershell
-cd .\moudle-3
-powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
+docker compose up -d --build --wait
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health | ConvertTo-Json -Depth 5
 ```
 
-[Hướng dẫn chạy Module 3](moudle-3/README.md)
+- Backend API (Module 2): `http://127.0.0.1:8000`
+- AI & RAG Engine (Module 3): `http://127.0.0.1:8001`
+- PostgreSQL 16 (host port): `127.0.0.1:5434`
 
-[Chạy Architecture IDE local](architecture-ide/README.md)
+## 2. Chạy VS Code Extension (Module 1)
+
+```powershell
+cd module-1
+npm ci
+npm run compile
+```
+
+Mở thư mục `d:\HKDN_MAIN` (hoặc `d:\HKDN_MAIN\module-1`) trong VS Code và nhấn **`F5`** để mở **Extension Development Host**.
+Mặc định `aiCodingMentor.useMockMode` là `false` và `aiCodingMentor.backendBaseUrl` là `http://localhost:8000` để kết nối thẳng vào Backend Docker stack.
+
+## 3. Kiểm thử toàn bộ dự án
+
+```powershell
+# Module 1 (Extension unit tests + Live E2E với Docker stack)
+cd D:\HKDN_MAIN\module-1
+npm run typecheck
+npm test
+npm run test:live
+
+# Module 2 (Backend unit/E2E tests + Real integration + SRS acceptance)
+cd D:\HKDN_MAIN\module-2
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe tests\run_real_integration.py
+.\.venv\Scripts\python.exe tests\run_srs_acceptance.py
+
+# Module 3 (AI/RAG unit tests + RAG precision@5 evaluation)
+cd D:\HKDN_MAIN\moudle-3
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe tests\eval_rag_quality.py
+```

@@ -1,0 +1,126 @@
+{
+  "name": "ai-coding-mentor",
+  "displayName": "AI Coding Mentor",
+  "description": "VS Code Extension client (Module 1) for AI Coding Mentor for Guided Debugging and Error Explanation.",
+  "version": "0.1.0",
+  "publisher": "ai-coding-mentor",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:aiCodingMentor.chatView",
+    "onCommand:aiCodingMentor.askMentor"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiCodingMentor",
+          "title": "AI Coding Mentor",
+          "icon": "resources/mentor-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiCodingMentor": [
+        {
+          "type": "webview",
+          "id": "aiCodingMentor.chatView",
+          "name": "AI Coding Mentor"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aiCodingMentor.newSession",
+        "title": "AI Coding Mentor: New Debug Session",
+        "icon": "$(add)"
+      },
+      {
+        "command": "aiCodingMentor.askMentor",
+        "title": "Ask AI Coding Mentor"
+      },
+      {
+        "command": "aiCodingMentor.showClientId",
+        "title": "AI Coding Mentor: View / Copy Client ID"
+      },
+      {
+        "command": "aiCodingMentor.resetClientId",
+        "title": "AI Coding Mentor: Reset / Set Client ID"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aiCodingMentor.newSession",
+          "when": "view == aiCodingMentor.chatView",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "aiCodingMentor.askMentor",
+          "when": "editorTextFocus",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI Coding Mentor",
+      "properties": {
+        "aiCodingMentor.useMockMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable Mock Mode to run the AI Coding Mentor extension standalone without a live backend server."
+        },
+        "aiCodingMentor.backendBaseUrl": {
+          "type": "string",
+          "default": "http://localhost:8000",
+          "description": "Base URL of the Backend Orchestrator REST API (used when Mock Mode is disabled)."
+        },
+        "aiCodingMentor.requestTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "description": "HTTP request timeout in milliseconds for analyze requests."
+        },
+        "aiCodingMentor.maxCodeLines": {
+          "type": "number",
+          "default": 300,
+          "minimum": 1,
+          "description": "Maximum number of code lines allowed per debug request before prompting for a smaller selection."
+        },
+        "aiCodingMentor.includeTerminalByDefault": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the Terminal Log toggle is enabled by default in the sidebar."
+        },
+        "aiCodingMentor.autoCollectDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically collect IDE diagnostics from the active editor when sending a debug request."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.js --production",
+    "watch": "node esbuild.js --watch",
+    "compile": "node esbuild.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "test:live": "node tests/live-e2e.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

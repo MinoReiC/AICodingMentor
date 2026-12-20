@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    
+
+    {
+      "name": "Run AI Coding Mentor Extension",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/module-1"
+      ],
+      "outFiles": [
+        "${workspaceFolder}/module-1/dist/**/*.js"
+      ],
+      "preLaunchTask": "module-1: compile"
+    }
+  ]
+}

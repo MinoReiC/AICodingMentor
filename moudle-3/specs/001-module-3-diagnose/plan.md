@@ -1,66 +1,34 @@
-# Kế hoạch kiến trúc — Module 3
+# Thiết kế triển khai — Module 2 + Module 3
 
-**Đặc tả** · [spec.md](spec.md)  
-**Contract nháp** · [OpenAPI](contracts/diagnose.openapi.yaml)  
-**Mục tiêu bàn giao** · Một dịch vụ AI độc lập với BE, cung cấp hướng dẫn ba cấp cho các lỗi có bằng chứng trong request, từ lỗi cú pháp đến lỗi lúc chạy và sai logic, đồng thời hỗ trợ RAG tri thức chung.
+## Quyết định kiến trúc
 
-## Constitution Check
+- Module 2 (`module-2/app`) sở hữu Contract 1, `X-Client-Id`, session/history, database metadata và file gốc.
+- Module 3 (`moudle-3/app`) cung cấp Contract 2 qua FastAPI, xác thực Bearer token nội bộ, phân tích Tree-sitter, ChromaDB và adapter Ollama.
+- Module 3 chỉ nhận HTTP từ Backend đã xác thực; Ollama URL phải là HTTP loopback. Không gửi code/log sang model cloud.
+- Hai hợp đồng có Pydantic schema và OpenAPI riêng. Module 2 từ chối response sai ID/level/schema hoặc vi phạm guardrails trước khi gửi cho client.
 
-BE tiếp tục sở hữu phiên và định danh. Các quyết định thay đổi Contract 2 đi qua Clarify. Mỗi kết luận sử dụng bằng chứng có nguồn, khớp phạm vi và cập nhật mức trợ giúp theo từng request. Fixture, các ca suy giảm và đo chất lượng được truy vết trong task.
+## Luồng chẩn đoán
 
-## 1. Kiến trúc và trách nhiệm
+1. `module-2/app/main.py` tạo request ID, chặn payload trên 100 KB và gắn correlation header.
+2. `routers/debug.py` xác thực `X-Client-Id`; `services/parser.py` chuẩn hóa diagnostics/log và chọn tối đa 20 dòng mỗi phía quanh lỗi nếu vị trí nằm trong snippet.
+3. `services/orchestrator.py` kiểm ownership, tải tối đa năm lượt history, ánh xạ ba cấp thành `Level 1`–`Level 3`, rồi gọi Module 3 với token nội bộ và timeout 25 giây.
+4. `moudle-3/app/api.py` kiểm token/schema/ngôn ngữ. `static_analysis.py` phân tích cú pháp, symbols, control flow, assignments và dòng tuyệt đối.
+5. `rag.py` truy vấn GLOBAL và, nếu được bật, USER theo client ID đã xác thực. RAG lỗi tạo warning nhưng không giả là đã lấy nguồn.
+6. `diagnosis.py` dùng policy trong `runtime-policy.json`, gọi `ai.py` với Ollama local trong deadline tổng 22 giây, kiểm references/guardrails/AST bản sửa và dựng `confidence`/`validation`.
+7. Module 2 xác thực Contract 2, lưu history nếu bật storage và trả Contract 1.
 
-API tích hợp hiện chạy qua `app.api:app` trong `moudle-3`. API và CLI dùng chung `app/diagnosis.py` để áp quy tắc hướng dẫn và `app/ai.py` để gọi provider bằng API key. Bốn tầng dưới đây mô tả ranh giới kiến trúc, gồm các adapter phân tích tĩnh và RAG sẽ được bổ sung.
+## Luồng tài liệu
 
-```mermaid
-flowchart LR
-    BE["Module 2"] --> API["API · FastAPI"]
-    API --> APP["Application · DiagnoseCode"]
-    APP --> DOMAIN["Domain · Evidence, LevelPolicy"]
-    APP --> AST["Infrastructure · Python AST"]
-    APP --> RAG["Infrastructure · ChromaDB"]
-    APP --> LLM["Infrastructure · Gemini API"]
-    APP -->|Kết quả đã kiểm tra| API
-    API -->|HTTP response| BE
-```
+Module 2 kiểm quyền và lưu file PDF/DOCX cùng metadata. Gateway gửi file qua API nội bộ Module 3; Module 3 trích nội dung theo trang, chunk, embedding và upsert vào collection ChromaDB persistent. Metadata chunk gồm `document_id`, `scope`, `user_id`, tên file, trang và ngôn ngữ. ID chunk xác định theo document/content version/index để đồng bộ lặp không nhân bản. Xóa tài liệu xóa vector trước rồi mới xóa file/metadata.
 
-| Tầng | Thành phần dự kiến | Trách nhiệm và điểm kiểm |
-| --- | --- | --- |
-| API | `app/api/diagnose.py`, `app/api/schemas.py` | Nhận `POST /internal/v1/ai/diagnose`, xác thực hợp đồng, gắn correlation ID, ánh xạ HTTP. Router gọi một use case và dùng schema output bốn trường. |
-| Application | `app/diagnosis.py` | Chuẩn bị dữ liệu để gọi model, áp chính sách cấp hướng dẫn và tạo response. Analyzer và retriever sẽ được bổ sung theo task. |
-| Domain | `app/domain/evidence.py`, `app/domain/pedagogy.py` | Kiểu bằng chứng, phạm vi nguồn, quy tắc định vị lỗi và quy tắc riêng cho từng cấp. Thử nghiệm bằng đối tượng Python thuần. |
-| Infrastructure | `app/ai.py` và các adapter phân tích, truy xuất | `app/ai.py` đọc `.env`, gọi Gemini API và giới hạn thời gian chờ. Adapter parse tĩnh và truy vấn vector thuộc các task tiếp theo. |
+## Persistence, giới hạn và suy giảm
 
-Module 2 sở hữu danh tính, phiên, lịch sử, file gốc và metadata tài liệu. Module 3 sở hữu việc phân tích snippet, nguồn trích, embedding và chỉ mục vector. Luồng ingest/delete dùng use case riêng để lỗi hoặc tải lớn ở ingest ít ảnh hưởng diagnose.
+- ChromaDB, Hugging Face model cache, Ollama model store và pip cache đều được cấu hình vào `D:\RAG_AI_MENTOR`.
+- PostgreSQL là backend ưu tiên; SQLite fallback chạy khi Postgres chưa khả dụng. Health thể hiện `degraded` để không che giấu tình trạng fallback.
+- Khi `ENABLE_HISTORY_STORAGE=false`, history chỉ ở memory tối đa 30 phút và tối đa năm lượt; không ghi code/log vào memory store.
+- API không thực thi code người dùng. AST kiểm tra tĩnh không chứng minh runtime behavior.
+- Snapshot SRS trong workspace bị cắt tại header `X-Client-Id:`; cần phần còn lại để khóa các trường/tiêu chí chưa có.
 
-## 2. Luồng diagnose
+## Kiểm thử
 
-1. **API.** Validate input theo Contract 2. Giữ lỗi validation riêng với lỗi provider. Ưu tiên dữ liệu đã chuẩn hóa từ BE và lấy `request_id` để liên kết log.
-2. **Bằng chứng.** Tạo `Evidence` có ID, nguồn, tệp và dòng nếu xác định được. `absolute_line = line_offset + snippet_line - 1`. Dùng AST và quy tắc cục bộ để xác nhận off-by-one đơn giản. Khi AST không đọc được, dùng log/diagnostics và đưa ra giả thuyết phù hợp với dữ liệu.
-3. **RAG.** Dùng câu hỏi, tên lỗi, ngôn ngữ và symbol làm query. Tra collection chung. Khi mở rộng kho cá nhân, yêu cầu danh tính từ BE và áp bộ lọc `user_id` trước truy xuất. RAG thiếu hoặc lỗi thì giữ kết quả phân tích code và log.
-4. **Sinh hướng dẫn.** `app/diagnosis.py` đọc [runtime-policy.json](runtime-policy.json) và đưa quy tắc cùng danh sách bước của cấp đã chọn vào system instruction. `generateContent` của Gemini API nhận schema yêu cầu một phần tử `steps` cho mỗi bước. Level 1–2 bỏ lịch sử khỏi ngữ cảnh. Level 3 có thêm `suggested_code` có thể là `null`. Module 3 kiểm tra các bước và ghép nội dung Gemini với tiêu đề từ cấu hình vào `answer` của Contract 2.
-5. **Kiểm tra kết quả.** Kiểm tra ID, cấp độ, vị trí và phạm vi bản sửa. Lọc các phần lịch sử, câu trả lời và trích dẫn làm lộ lời giải ở Level 1–2. Khi bằng chứng không đủ, dùng phản hồi kiểm tra có giới hạn. Tạo references từ metadata truy xuất thay vì lấy URL do model sinh.
-6. **Trả kết quả.** REST đồng bộ. Trả `level`, `answer`, `suggested_code`, `references` hoặc lỗi có mã. Ghi `request_id`, stage, latency và mã lỗi. Đưa timeout tới BE trước 25 giây theo ngân sách 23 giây đề xuất, dùng monotonic deadline và giới hạn từng truy vấn theo thời gian còn lại.
-
-## 3. Luồng lập chỉ mục tài liệu
-
-PoC đưa một mẫu tri thức chung vào ChromaDB. Ở giai đoạn tiếp theo, endpoint ingest/delete nội bộ tiếp nhận yêu cầu đã được BE kiểm quyền. Dùng PyMuPDF hoặc python-docx để trích nội dung, chia theo trang/tiêu đề, rồi embedding cùng phiên bản với query. Lưu `document_id`, scope, định danh, vị trí nguồn và phiên bản embedding. ID chunk xác định theo tài liệu, phiên bản và vị trí để ingest lại không tạo bản sao. Khi cập nhật, giữ phiên bản đang phục vụ đến khi phiên bản mới sẵn sàng. Khôi phục trạng thái bằng đối soát theo tài liệu và phiên bản sau timeout.
-
-## 4. Mô hình dữ liệu và lựa chọn kỹ thuật
-
-| Kiểu | Ý nghĩa |
-| --- | --- |
-| DiagnoseRequest | UUID, level, code, ngữ cảnh lỗi và cờ RAG. Payload BE là dữ liệu đầu vào; giữ các trường API tại biên. |
-| Evidence | Nguồn `code`, `diagnostic` hoặc `terminal`, ID nội bộ, vị trí và mô tả đối chiếu. |
-| KnowledgeChunk | ID, nội dung, phạm vi, nguồn, vị trí và phiên bản embedding. |
-| MentorDraft | Hướng dẫn, ID bằng chứng, ID nguồn, tùy chọn bản sửa. Qua quy tắc cấp độ trước khi chuyển sang response public. |
-| DiagnoseResponse | Bốn trường Contract 2. BE quản lý phiên và ánh xạ sang Contract 1. |
-
-PoC hiện dùng Python 3.12, FastAPI/Pydantic và Gemini API theo cấu hình `.env`. Chọn code điều phối trực tiếp để kiểm thử bằng stub. Phân tích tĩnh, model cục bộ theo SRS và ChromaDB là các phần mở rộng. Giữ embedding sau adapter và chọn model sau khi có baseline trên máy demo.
-
-## 5. Kiểm thử và điểm rà soát
-
-- Dùng fixture BE và OpenAPI để kiểm tra format, giá trị thiếu, case sai payload và ánh xạ HTTP ngay khi chưa có model.
-- Dùng stub để kiểm deadline, lọc history và cấu trúc output. Dùng provider AI thật sau khi cấu hình key để đo chất lượng và độ trễ, rồi test thêm truy xuất và nguồn khi nối ChromaDB.
-- Đối soát SRS và file BE thật qua bước Clarify trước khi chốt schema. Giữ trạng thái giả định của các trường bổ sung trong tài liệu đến khi hai nhóm thống nhất.
-- Đánh giá sản phẩm theo [tasks.md](tasks.md). Các smoke test trên tài liệu và JSON chưa đo được chất lượng inference hay tính đúng của API chạy thật.
+Module 2: `python -m pytest -q` kiểm parser, output guard, ownership, memory và POC API. Module 3: `python -m unittest discover -s tests -v` kiểm adapter Ollama giả lập, auth, schema, RAG utility và Tree-sitter. Kiểm thử runtime dùng hai API thật, health checks và script lưu response; PostgreSQL và toàn bộ tiêu chí SRS chưa được nghiệm thu.

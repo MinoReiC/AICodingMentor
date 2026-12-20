@@ -2,3 +2,10 @@
 /.tools/
 /output/
 __pycache__/
+module-2/.venv/
+module-2/.env
+module-2/*.db
+module-2/uploads/*
+!module-2/uploads/.gitkeep
+module-1/node_modules/
+module-1/dist/
