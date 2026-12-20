@@ -10,7 +10,7 @@ Hệ thống trợ lý AI hỗ trợ sinh viên/lập trình viên gỡ lỗi th
 | :--- | :--- | :--- | :--- | :--- |
 | **Nhóm 3.2** | **Module 1 — Client** (VS Code Extension `.vsix`) | `module-1` | `module-1/` | TypeScript, ReactJS Webview, VS Code API |
 | **Nhóm 3.3** | **Module 2 — Backend Orchestrator** | `module-2` | `module-2/` | Python, FastAPI, PostgreSQL (SQLite fallback) |
-| **Nhóm 3.1** | **Module 3 — AI & RAG Engine** | `module-3` | `module-3/` | Python, FastAPI, Gemini/Ollama, ChromaDB, Spec-Kit |
+| **Nhóm 3.1** | **Module 3 — AI & RAG Engine** | `module-3` | `module-3/` | Python, FastAPI, Ollama, ChromaDB |
 | **Chung** | Tài liệu SRS & API Contract | `main` | `docs/` | Markdown / DOCX / OpenAPI |
 
 ---

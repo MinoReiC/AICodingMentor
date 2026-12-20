@@ -27,8 +27,8 @@ services:
       SQLITE_FALLBACK_PATH: /app/mentor_local.db
       ENABLE_HISTORY_STORAGE: "true"
       AI_ENGINE_URL: http://host.docker.internal:8001
-      AI_TIMEOUT_SECONDS: "25"
-      MOCK_AI_MODE: "true"
+      AI_TIMEOUT_SECONDS: "110"
+      MOCK_AI_MODE: "False"
       ACCESS_TOKEN: ""
       ADMIN_API_KEY: admin-secret-key-2026
       UPLOAD_DIR: /app/uploads

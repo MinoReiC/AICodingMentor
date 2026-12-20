@@ -1,0 +1,16 @@
+/__pycache__/
+*.py[cod]
+/.venv/
+/.pytest_cache/
+/.coverage*
+/htmlcov/
+/build/
+/dist/
+/*.egg-info/
+/data/chroma/
+/.env
+/.env.*
+!/.env.example
+/module-3-source.zip
+/p1_5_diagnostics_step1.patch
+/tests/debug_*.py

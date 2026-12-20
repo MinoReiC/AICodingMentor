@@ -1,0 +1,5 @@
+{
+  "aiCodingMentor.useMockMode": false,
+  "aiCodingMentor.backendBaseUrl": "http://localhost:8000",
+  "aiCodingMentor.requestTimeoutMs": 120000
+}

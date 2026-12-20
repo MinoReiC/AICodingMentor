@@ -21,7 +21,7 @@ export interface MentorClientConfig {
   clientId?: string;
 }
 
-export const DEFAULT_ANALYZE_TIMEOUT_MS = 30_000;
+export const DEFAULT_ANALYZE_TIMEOUT_MS = 120_000;
 export const HEALTH_TIMEOUT_MS = 5_000;
 export const MAX_PAYLOAD_BYTES = 102_400;
 export const DEFAULT_MAX_CODE_LINES = 300;

@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     enable_history_storage: bool = True
 
     ai_engine_url: str = "http://localhost:8001"
-    ai_timeout_seconds: float = 25.0
+    ai_timeout_seconds: float = 110.0
     mock_ai_mode: bool = True
 
     access_token: str = ""

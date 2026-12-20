@@ -48,11 +48,11 @@ VS Code Extension đóng vai trò giao diện tương tác (**Client — Module 
 
 Khi đã khởi chạy Backend Orchestrator (ví dụ FastAPI tại `http://localhost:8000` cung cấp `GET /api/v1/health` và `POST /api/v1/debug/analyze`):
 
-1. Mở VS Code **Settings** (`Ctrl+,`) trên Extension Development Host (hoặc thêm vào `.vscode/settings.json`).
-2. Tìm thiết lập **`AI Coding Mentor`**:
-   - Bỏ chọn **`aiCodingMentor.useMockMode`** (đặt thành `false`).
-   - Đảm bảo **`aiCodingMentor.backendBaseUrl`** là `http://localhost:8000` (giá trị mặc định).
-3. Badge trạng thái ở đầu Sidebar sẽ tự động kiểm tra `GET /api/v1/health` và chuyển thành **`BACKEND: ONLINE`** (hoặc **`BACKEND: OFFLINE`** nếu server chưa chạy; bạn có thể nhấn vào badge để kiểm tra lại kết nối).
+1. Mở **thư mục repository gốc** trong VS Code.
+2. Chọn cấu hình **`Run AI Coding Mentor (Module 1 + Backend)`** trong Run and Debug rồi nhấn **F5**. Cấu hình sẽ build Module 1 và mở Extension Development Host với Real Backend Mode.
+3. Mở sidebar **AI Coding Mentor**. Badge sẽ kiểm tra `GET /api/v1/health` và hiện **`BACKEND: ONLINE`** nếu Backend và AI Engine sẵn sàng.
+
+Không có web server riêng ở cổng `3000` hoặc `5173`: giao diện Module 1 là VS Code Webview. Nếu mở riêng thư mục `module-1`, cấu hình `.vscode/settings.json` ở repository root không được áp dụng; hãy mở repository root hoặc đặt `aiCodingMentor.useMockMode=false` trong Settings của Extension Development Host.
 
 ## Lệnh phát triển hữu ích
 

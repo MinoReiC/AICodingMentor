@@ -9,7 +9,7 @@ Phân hệ trung gian điều phối của hệ thống **AI Coding Mentor for G
   - **Error Parser (Regex)** tách lỗi từ `diagnostics[]` và `terminal_log` (Python, JS/TS, Java, C/C++).
   - **Code Window Extractor** trích xuất đoạn mã trọng tâm kèm `line_offset`.
   - Ánh xạ `selected_level` (`BASIC_HINT` / `DETAILED_EXPLANATION` / `SOLUTION`) ↔ `hint_level` (`Level 1` / `Level 2` / `Level 3`), gắn `execution_trace: null`, nạp 5 lượt lịch sử gần nhất.
-  - Chế độ `MOCK_AI_MODE=true` chạy độc lập hoặc gọi thật sang Module 3 (`http://localhost:8001/internal/v1/ai/diagnose`) với timeout 25s.
+  - Chế độ `MOCK_AI_MODE=true` chạy độc lập hoặc gọi thật sang Module 3 (`http://localhost:8001/internal/v1/ai/diagnose`) với timeout 110s.
 - **Session & History (`GET /api/v1/sessions`, `GET/DELETE /api/v1/sessions/{session_id}`)**: Lưu trữ đầy đủ trên PostgreSQL (tự động fallback SQLite khi chạy local chưa bật Postgres).
 - **Quản lý tài liệu cá nhân — FR-04 (`/api/v1/documents`)**: Upload PDF/DOCX (<= 10 MB) gắn `X-User-Id`, kiểm tra quyền sở hữu (`403 FORBIDDEN` nếu xóa chéo user) và điều phối ingest/xóa vector sang Module 3.
 - **Quản lý cơ sở tri thức Admin — FR-11 (`/api/v1/admin/knowledge`)**: Thêm, cập nhật, xóa và đồng bộ lại (`POST /sync`) tài liệu `scope=GLOBAL` bảo vệ bởi `X-Admin-Key`.

@@ -140,12 +140,24 @@ async def run_debug_orchestration(
                 resp = await client.post(url, json=contract2_payload.model_dump())
         except httpx.TimeoutException:
             db.log_audit(request_id, "ai_orchestration", 504, "AI_TIMEOUT")
-            raise AppException(504, "AI_TIMEOUT", "AI & RAG Engine xử lý quá thời gian quy định (25 giây).")
+            raise AppException(
+                504,
+                "AI_TIMEOUT",
+                "AI & RAG Engine xử lý quá thời gian quy định "
+                f"({settings.ai_timeout_seconds:g} giây).",
+            )
         except httpx.HTTPError:
             db.log_audit(request_id, "ai_orchestration", 502, "AI_ENGINE_UNAVAILABLE")
             raise AppException(502, "AI_ENGINE_UNAVAILABLE", "Không thể kết nối tới AI & RAG Engine (Module 3).")
 
         if resp.status_code >= 400:
+            if resp.status_code == 504:
+                db.log_audit(request_id, "ai_orchestration", 504, "AI_TIMEOUT")
+                raise AppException(
+                    504,
+                    "AI_TIMEOUT",
+                    "AI & RAG Engine xử lý quá thời gian quy định.",
+                )
             db.log_audit(request_id, "ai_orchestration", 502, "AI_ENGINE_UNAVAILABLE")
             raise AppException(502, "AI_ENGINE_UNAVAILABLE", f"AI & RAG Engine trả về lỗi HTTP {resp.status_code}.")
 
