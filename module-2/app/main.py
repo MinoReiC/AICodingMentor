@@ -1,0 +1,90 @@
+import uuid
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.config import settings
+from app.database import db
+from app.exceptions import (
+    AppException,
+    app_exception_handler,
+    unhandled_exception_handler,
+    validation_exception_handler,
+)
+from app.routers import admin_knowledge, debug, documents, health, sessions
+
+app = FastAPI(
+    title="Module 2 — Backend Orchestrator & Knowledge Gateway",
+    version=settings.app_version,
+    description="AI Coding Mentor for Guided Debugging and Error Explanation (Nhóm 3.3)",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def request_guard_middleware(request: Request, call_next):
+    req_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+    request.state.request_id = req_id
+
+    if request.url.path == "/api/v1/debug/analyze" and request.method == "POST":
+        content_length = request.headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > settings.max_debug_payload_bytes:
+            db.log_audit(req_id, "payload_guard", 413, "PAYLOAD_TOO_LARGE")
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "request_id": req_id,
+                    "session_id": None,
+                    "status": "error",
+                    "level": None,
+                    "answer": None,
+                    "suggested_code": None,
+                    "references": [],
+                    "error": {
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": "Dung lượng payload phân tích vượt quá 100 KB.",
+                    },
+                },
+            )
+        body = await request.body()
+        if len(body) > settings.max_debug_payload_bytes:
+            db.log_audit(req_id, "payload_guard", 413, "PAYLOAD_TOO_LARGE")
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "request_id": req_id,
+                    "session_id": None,
+                    "status": "error",
+                    "level": None,
+                    "answer": None,
+                    "suggested_code": None,
+                    "references": [],
+                    "error": {
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": "Dung lượng payload phân tích vượt quá 100 KB.",
+                    },
+                },
+            )
+
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = req_id
+    return response
+
+
+app.add_exception_handler(AppException, app_exception_handler)
+app.add_exception_handler(RequestValidationError, validation_exception_handler)
+app.add_exception_handler(Exception, unhandled_exception_handler)
+
+app.include_router(health.router)
+app.include_router(debug.router)
+app.include_router(sessions.router)
+app.include_router(documents.router)
+app.include_router(admin_knowledge.router)
