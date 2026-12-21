@@ -55,11 +55,11 @@ Kiểm tra trường `"status"` là `"healthy"` (`postgres: "up"`, `ai_engine: "
 ### Tính năng 1: Theo dõi trạng thái kết nối (`Status Badge`)
 - **Mô tả**: Hiển thị trạng thái thực tế của Backend, PostgreSQL, AI Engine, Ollama và ChromaDB ngay trên đầu Sidebar.
 - **Các trạng thái**:
-  - `BACKEND: ONLINE` (xanh lá): Toàn bộ Backend + PostgreSQL + AI Engine + Ollama + RAG đang hoạt động bình thường.
+  - `Sẵn sàng` (xanh lá): Toàn bộ Backend + PostgreSQL + AI Engine + Ollama + RAG đang hoạt động bình thường.
   - `Cảnh báo: ...` (vàng — `degraded`): Backend vẫn chạy nhưng một thành phần suy giảm (ví dụ dùng SQLite fallback hoặc RAG/Ollama chưa sẵn sàng).
-  - `BACKEND: OFFLINE` (đỏ): Không kết nối được Backend tại `aiCodingMentor.backendBaseUrl`.
-  - `MOCK MODE` (xám/tím): Chạy giả lập độc lập không cần Backend (`aiCodingMentor.useMockMode = true`).
-- **Cách dùng**: Bấm trực tiếp vào badge trạng thái bất kỳ lúc nào để kiểm tra lại `/api/v1/health`.
+  - `Backend Offline` (đỏ): Không kết nối được Backend tại `aiCodingMentor.backendBaseUrl`.
+  - `MOCK MODE` (xanh dương): Chạy giả lập độc lập không cần Backend (`aiCodingMentor.useMockMode = true`).
+- **Cách dùng**: Bấm trực tiếp vào badge trạng thái bất kỳ lúc nào để kiểm tra lại `/api/v1/health`. Nếu đang kẹt ở `MOCK MODE` do User Settings cũ, bấm vào badge `MOCK MODE` → chọn **`Kết nối Backend thật`** (hoặc chạy lệnh `AI Coding Mentor: Switch Backend / Mock Mode`).
 
 ---
 

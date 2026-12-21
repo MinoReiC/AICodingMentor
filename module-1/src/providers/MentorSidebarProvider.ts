@@ -154,7 +154,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     private readonly getRuntimeSettings: () => SidebarRuntimeSettings = () => ({
       includeTerminalByDefault: false,
       autoCollectDiagnostics: true,
-    })
+    }),
+    private readonly onRequestSwitchToBackend?: () => Promise<void>
   ) {
     this.includeTerminal = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
@@ -255,6 +256,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'checkHealth':
+          if (this.apiClient.isMockMode()) {
+            const choice = await vscode.window.showInformationMessage(
+              'Đang chạy Mock Mode (giả lập, không gọi Backend). Bạn có muốn tắt Mock Mode để kết nối Backend thật?',
+              'Kết nối Backend thật',
+              'Mở Settings'
+            );
+            if (choice === 'Kết nối Backend thật' && this.onRequestSwitchToBackend) {
+              await this.onRequestSwitchToBackend();
+            } else if (choice === 'Mở Settings') {
+              void vscode.commands.executeCommand(
+                'workbench.action.openSettings',
+                'aiCodingMentor.useMockMode'
+              );
+            }
+          }
           await this.refreshHealth();
           break;
 
@@ -2106,7 +2122,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         if (health.mode === 'mock' || health.status === 'mock') {
           statusBadge.classList.add('mock');
           statusText.textContent = 'MOCK MODE';
-          statusBadge.title = 'Đang chạy Mock Mode cục bộ (nhấn để làm mới)';
+          statusBadge.title = 'Đang chạy Mock Mode cục bộ (nhấn để chuyển sang Backend thật hoặc làm mới)';
           return;
         }
 

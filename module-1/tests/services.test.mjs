@@ -1168,3 +1168,53 @@ test('MentorSidebarProvider escalates Level 1 -> Level 2 -> Level 3 without re-t
   assert.ok(html.includes('Xem giải pháp (Level 3)'));
   assert.ok(html.includes('data-action="escalate-level"'));
 });
+
+test('MentorSidebarProvider allows switching from Mock Mode to live Backend when clicking status badge', async () => {
+  const baseMock = createVscodeMock();
+  const vscodeMock = {
+    ...baseMock,
+    window: {
+      ...baseMock.window,
+      showInformationMessage: async () => 'Kết nối Backend thật',
+    },
+  };
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  let useMockMode = true;
+  const client = new MentorApiClient(() => ({
+    useMockMode,
+    backendBaseUrl: 'http://127.0.0.1:8000',
+  }));
+  client.checkHealth = async () =>
+    useMockMode
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'healthy', online: true, backendUrl: 'http://127.0.0.1:8000' };
+
+  const postedMessages = [];
+  const provider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    client,
+    undefined,
+    undefined,
+    async () => {
+      useMockMode = false;
+    }
+  );
+  provider.view = {
+    webview: {
+      postMessage: async (msg) => {
+        postedMessages.push(msg);
+        return true;
+      },
+    },
+  };
+
+  await provider.handleWebviewMessage({ command: 'checkHealth' });
+  assert.equal(useMockMode, false);
+  const lastHealthMsg = postedMessages.filter((m) => m.type === 'healthUpdate').at(-1);
+  assert.ok(lastHealthMsg);
+  assert.equal(lastHealthMsg.health.mode, 'backend');
+  assert.equal(lastHealthMsg.health.status, 'healthy');
+});

@@ -52,6 +52,10 @@
       {
         "command": "aiCodingMentor.resetClientId",
         "title": "AI Coding Mentor: Reset / Set Client ID"
+      },
+      {
+        "command": "aiCodingMentor.toggleMockMode",
+        "title": "AI Coding Mentor: Switch Backend / Mock Mode"
       }
     ],
     "menus": {
