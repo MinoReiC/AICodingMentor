@@ -17,7 +17,7 @@ import { MockMentorService } from './services/mockMentorService';
 function readExtensionConfig(clientId?: string): MentorClientConfig {
   const config = vscode.workspace.getConfiguration('aiCodingMentor');
   return {
-    useMockMode: config.get<boolean>('useMockMode', true),
+    useMockMode: config.get<boolean>('useMockMode', false),
     backendBaseUrl: config.get<string>('backendBaseUrl', 'http://localhost:8000'),
     requestTimeoutMs: config.get<number>(
       'requestTimeoutMs',
@@ -62,11 +62,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     () => clientIdentity.getClientId()
   );
   const diffProvider = new SuggestedCodeContentProvider();
+  const setUseMockMode = async (enabled: boolean): Promise<void> => {
+    const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
+    await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Global);
+    if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+      await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Workspace);
+    }
+  };
+
   const sidebarProvider = new MentorSidebarProvider(
     contextCollector,
     apiClient,
     diffProvider,
-    readSidebarRuntimeSettings
+    readSidebarRuntimeSettings,
+    async () => {
+      await setUseMockMode(false);
+    }
   );
 
   context.subscriptions.push(
@@ -139,6 +150,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           );
         }
       }
+    }),
+    vscode.commands.registerCommand('aiCodingMentor.toggleMockMode', async () => {
+      const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
+      const nextMockMode = !cfg.get<boolean>('useMockMode', false);
+      await setUseMockMode(nextMockMode);
+      sidebarProvider.syncConfigurationChanges();
+      await sidebarProvider.refreshHealth();
+      void vscode.window.showInformationMessage(
+        nextMockMode
+          ? 'AI Coding Mentor đã chuyển sang Mock Mode (giả lập cục bộ).'
+          : 'AI Coding Mentor đã tắt Mock Mode và chuyển sang kết nối Backend thật.'
+      );
     }),
     vscode.window.onDidChangeActiveTextEditor(() => {
       sidebarProvider.refreshContextPreview();

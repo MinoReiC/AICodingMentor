@@ -32,7 +32,7 @@ function loadTsModule(entryPoint, mocks = {}) {
 const { ClientIdentityService, CLIENT_ID_STORAGE_KEY } = loadTsModule(
   'src/services/clientIdentity.ts'
 );
-const { sanitizeTerminalLog } = loadTsModule('src/services/sanitizer.ts');
+const { sanitizeTerminalLog, splitMessageAndTerminalLog } = loadTsModule('src/services/sanitizer.ts');
 const { MockMentorService } = loadTsModule('src/services/mockMentorService.ts');
 const { MentorApiClient, ApiClientError } = loadTsModule('src/services/apiClient.ts');
 
@@ -176,6 +176,24 @@ test('sanitizeTerminalLog strips ANSI codes, redacts secrets/DB URIs, and caps t
   const longLine = 'A'.repeat(5000);
   const capped = sanitizeTerminalLog(longLine);
   assert.equal(capped.length, 4000);
+
+  // Single-box auto-detection tests
+  const pureQuestion = splitMessageAndTerminalLog('Tại sao vòng lặp bị lỗi?');
+  assert.equal(pureQuestion.message, 'Tại sao vòng lặp bị lỗi?');
+  assert.equal(pureQuestion.terminalLog, null);
+
+  const pureTraceback = splitMessageAndTerminalLog(
+    'Traceback (most recent call last):\n  File "a.py", line 2, in <module>\nIndexError: list index out of range'
+  );
+  assert.equal(pureTraceback.message, 'Phân tích lỗi từ terminal log và đoạn mã hiện tại.');
+  assert.ok(pureTraceback.terminalLog && pureTraceback.terminalLog.includes('IndexError: list index out of range'));
+
+  const mixed = splitMessageAndTerminalLog(
+    'Giải thích lỗi này giúp mình\nTraceback (most recent call last):\n  File "a.py", line 2\nKeyError: "id" API_KEY=sk-1234567890abcdef1234567890'
+  );
+  assert.equal(mixed.message, 'Giải thích lỗi này giúp mình');
+  assert.ok(mixed.terminalLog && mixed.terminalLog.includes('KeyError: "id"'));
+  assert.ok(!mixed.terminalLog.includes('sk-1234567890abcdef1234567890'));
 });
 
 test('MockMentorService enforces Contract 1 (3 levels, 3-field references, AbortSignal, and session history)', async () => {
@@ -485,7 +503,8 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
   const html = provider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
   assert.ok(html.includes('Content-Security-Policy'));
   assert.ok(html.includes('Lịch sử'));
-  assert.ok(html.includes('Gửi kèm Terminal Log'));
+  assert.ok(!html.includes('Gửi kèm Terminal Log'));
+  assert.ok(!html.includes('terminalLogDetails'));
 
   const cspNonceMatch = html.match(/script-src 'nonce-([a-f0-9]+)'/);
   const scriptNonceMatch = html.match(/<script nonce="([a-f0-9]+)">/);
@@ -546,10 +565,6 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
     historyRefreshBtn: makeElement('historyRefreshBtn'),
     historyCloseBtn: makeElement('historyCloseBtn'),
     chatThread: makeElement('chatThread'),
-    terminalLogDetails: makeElement('terminalLogDetails'),
-    includeTerminalCheckbox: makeElement('includeTerminalCheckbox'),
-    terminalLogInput: makeElement('terminalLogInput'),
-    terminalLogBadge: makeElement('terminalLogBadge'),
     messageInput: makeElement('messageInput'),
     sendBtn: makeElement('sendBtn'),
     levelCaption: makeElement('levelCaption'),
@@ -590,14 +605,12 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
   vm.runInNewContext(match[1], sandbox);
   assert.deepEqual(postedMessages[0], { command: 'ready' });
 
-  // Send message with includeTerminal enabled
-  elements.includeTerminalCheckbox.checked = true;
-  elements.terminalLogInput.value = 'KeyError: "id"';
-  elements.messageInput.value = 'Fix lỗi giúp mình';
+  // Send message + traceback via the single bottom input box
+  elements.messageInput.value = 'Fix lỗi giúp mình\nKeyError: "id"';
   elements.sendBtn.dispatch('click', { preventDefault: () => {} });
 
   assert.equal(postedMessages[1].command, 'sendMessage');
-  assert.equal(postedMessages[1].includeTerminal, true);
+  assert.equal(postedMessages[1].message, 'Fix lỗi giúp mình\nKeyError: "id"');
   assert.ok(elements.chatThread.innerHTML.includes('Dừng'));
 
   // Simulate stateSync with XSS payload + Level 3 Code Preview + empty references
@@ -1014,4 +1027,194 @@ test('MentorSidebarProvider manages Mock Mode session history (list, load, delet
   assert.equal(provider.sessionId, null);
   const histAfterDel = [...posted].reverse().find((m) => m.type === 'historyUpdate');
   assert.equal(histAfterDel.history.sessions.length, 0);
+});
+
+test('ContextCollector normalizes absolute paths from outside-workspace files to basename', () => {
+  const mockDoc = {
+    uri: { fsPath: 'C:\\temp\\standalone_bug.py', path: '/C:/temp/standalone_bug.py' },
+    languageId: 'python',
+    version: 1,
+    lineCount: 1,
+    getText: () => 'print(1/0)',
+  };
+  const vscodeMock = createVscodeMock({
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    window: {
+      activeTextEditor: {
+        document: mockDoc,
+        selection: { isEmpty: true },
+      },
+    },
+    workspace: {
+      asRelativePath: () => 'C:\\temp\\standalone_bug.py',
+    },
+    languages: {
+      getDiagnostics: () => [],
+    },
+  });
+
+  const { ContextCollector } = loadTsModule('src/services/contextCollector.ts', {
+    vscode: vscodeMock,
+  });
+  const collector = new ContextCollector();
+  const res = collector.collect();
+  assert.equal(res.ok, true);
+  assert.equal(res.data.file_context.relative_path, 'standalone_bug.py');
+});
+
+test('MentorSidebarProvider escalates Level 1 -> Level 2 -> Level 3 without re-typing prompt and preserves context snapshot', async () => {
+  const vscodeMock = createVscodeMock();
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  const sentRequests = [];
+  const mockClient = new MentorApiClient(() => ({
+    useMockMode: true,
+    backendBaseUrl: 'http://localhost:8000',
+  }));
+  mockClient.checkHealth = async () => ({
+    mode: 'mock',
+    status: 'mock',
+    online: true,
+  });
+  mockClient.analyzeDebug = async (req) => {
+    sentRequests.push(req);
+    return {
+      request_id: req.request_id,
+      session_id: req.session_id || 'sess-escalate-1',
+      status: 'success',
+      level: req.selected_level,
+      answer: `Answer for ${req.selected_level}`,
+      suggested_code: req.selected_level === 'SOLUTION' ? 'for i in range(len(arr)):' : null,
+      references: [],
+      error: null,
+    };
+  };
+
+  let editorOpen = true;
+  const provider = new MentorSidebarProvider(
+    {
+      collect: () =>
+        editorOpen
+          ? {
+              ok: true,
+              data: {
+                code: 'for i in range(len(arr) + 1):\n    total += arr[i]',
+                language: 'python',
+                diagnostics: [],
+                file_context: {
+                  relative_path: 'test_loop.py',
+                  scope_mode: 'SELECTION',
+                  start_line: 3,
+                  end_line: 4,
+                  document_version: 2,
+                },
+                selectionRange: null,
+              },
+            }
+          : { ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'No editor' },
+      getPreview: () => null,
+    },
+    mockClient
+  );
+  provider.view = {
+    webview: {
+      postMessage: async () => true,
+    },
+  };
+
+  // Step 1: initial question + traceback pasted in the single bottom input box at Level 1
+  await provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Tại sao vòng lặp bị IndexError?\nTraceback (most recent call last):\n  File "test_loop.py", line 4\nIndexError: list index out of range',
+    selectedLevel: 'BASIC_HINT',
+  });
+  assert.equal(sentRequests.length, 1);
+  assert.equal(sentRequests[0].selected_level, 'BASIC_HINT');
+  assert.equal(sentRequests[0].message, 'Tại sao vòng lặp bị IndexError?');
+  assert.ok(sentRequests[0].terminal_log && sentRequests[0].terminal_log.includes('IndexError: list index out of range'));
+  assert.equal(provider.sessionId, 'sess-escalate-1');
+
+  // Step 2: user closes editor / switches tab, then clicks Level 2 escalation button
+  editorOpen = false;
+  await provider.handleWebviewMessage({
+    command: 'escalateLevel',
+    targetLevel: 'DETAILED_EXPLANATION',
+  });
+  assert.equal(sentRequests.length, 2);
+  assert.equal(sentRequests[1].session_id, 'sess-escalate-1');
+  assert.equal(sentRequests[1].selected_level, 'DETAILED_EXPLANATION');
+  assert.ok(sentRequests[1].message.includes('Tại sao vòng lặp bị IndexError?'));
+  assert.ok(sentRequests[1].terminal_log && sentRequests[1].terminal_log.includes('IndexError: list index out of range'));
+  assert.equal(sentRequests[1].file_context.relative_path, 'test_loop.py');
+  assert.equal(sentRequests[1].file_context.scope_mode, 'SELECTION');
+
+  // Step 3: escalate to Level 3
+  await provider.handleWebviewMessage({
+    command: 'escalateLevel',
+    targetLevel: 'SOLUTION',
+    includeTerminal: false,
+  });
+  assert.equal(sentRequests.length, 3);
+  assert.equal(sentRequests[2].session_id, 'sess-escalate-1');
+  assert.equal(sentRequests[2].selected_level, 'SOLUTION');
+  assert.ok(sentRequests[2].message.includes('Tại sao vòng lặp bị IndexError?'));
+  assert.equal(provider.messages.at(-1).suggestedCode, 'for i in range(len(arr)):');
+
+  // Verify HTML includes escalate button markup for BASIC_HINT & DETAILED_EXPLANATION
+  const html = provider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
+  assert.ok(html.includes('Giải thích sâu hơn (Level 2)'));
+  assert.ok(html.includes('Xem giải pháp (Level 3)'));
+  assert.ok(html.includes('data-action="escalate-level"'));
+});
+
+test('MentorSidebarProvider allows switching from Mock Mode to live Backend when clicking status badge', async () => {
+  const baseMock = createVscodeMock();
+  const vscodeMock = {
+    ...baseMock,
+    window: {
+      ...baseMock.window,
+      showInformationMessage: async () => 'Kết nối Backend thật',
+    },
+  };
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  let useMockMode = true;
+  const client = new MentorApiClient(() => ({
+    useMockMode,
+    backendBaseUrl: 'http://127.0.0.1:8000',
+  }));
+  client.checkHealth = async () =>
+    useMockMode
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'healthy', online: true, backendUrl: 'http://127.0.0.1:8000' };
+
+  const postedMessages = [];
+  const provider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    client,
+    undefined,
+    undefined,
+    async () => {
+      useMockMode = false;
+    }
+  );
+  provider.view = {
+    webview: {
+      postMessage: async (msg) => {
+        postedMessages.push(msg);
+        return true;
+      },
+    },
+  };
+
+  await provider.handleWebviewMessage({ command: 'checkHealth' });
+  assert.equal(useMockMode, false);
+  const lastHealthMsg = postedMessages.filter((m) => m.type === 'healthUpdate').at(-1);
+  assert.ok(lastHealthMsg);
+  assert.equal(lastHealthMsg.health.mode, 'backend');
+  assert.equal(lastHealthMsg.health.status, 'healthy');
 });

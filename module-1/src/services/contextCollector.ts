@@ -1,3 +1,4 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ContextPreview,
@@ -39,7 +40,10 @@ export class ContextCollector {
     }
 
     const document = editor.document;
-    const relativePath = vscode.workspace.asRelativePath(document.uri);
+    const relativePath = this.normalizeRelativePath(
+      vscode.workspace.asRelativePath(document.uri, false),
+      document.uri
+    );
     const { code, scopeMode, startLine, endLine, selectionRange } =
       this.extractCodeScope(editor);
     const collectDiags = options.autoCollectDiagnostics !== false;
@@ -72,7 +76,10 @@ export class ContextCollector {
     }
 
     const document = editor.document;
-    const relativePath = vscode.workspace.asRelativePath(document.uri);
+    const relativePath = this.normalizeRelativePath(
+      vscode.workspace.asRelativePath(document.uri, false),
+      document.uri
+    );
     const { code, scopeMode, startLine, endLine } = this.extractCodeScope(editor);
     const collectDiags = options.autoCollectDiagnostics !== false;
     const errorCount = collectDiags
@@ -173,5 +180,18 @@ export class ContextCollector {
       return code.value;
     }
     return null;
+  }
+
+  private normalizeRelativePath(rawPath: string, uri: vscode.Uri): string {
+    const trimmed = (rawPath || '').trim();
+    const isAbsolute =
+      path.isAbsolute(trimmed) ||
+      path.win32.isAbsolute(trimmed) ||
+      /^[A-Za-z]:[/\\]/.test(trimmed);
+    if (!trimmed || isAbsolute || trimmed.split(/[/\\]/).includes('..')) {
+      const fallback = path.basename(uri.fsPath || uri.path || trimmed || 'untitled.txt');
+      return fallback || 'untitled.txt';
+    }
+    return trimmed.replace(/\\/g, '/');
   }
 }

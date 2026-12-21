@@ -52,6 +52,10 @@
       {
         "command": "aiCodingMentor.resetClientId",
         "title": "AI Coding Mentor: Reset / Set Client ID"
+      },
+      {
+        "command": "aiCodingMentor.toggleMockMode",
+        "title": "AI Coding Mentor: Switch Backend / Mock Mode"
       }
     ],
     "menus": {
@@ -75,7 +79,7 @@
       "properties": {
         "aiCodingMentor.useMockMode": {
           "type": "boolean",
-          "default": true,
+          "default": false,
           "description": "Enable Mock Mode to run the AI Coding Mentor extension standalone without a live backend server."
         },
         "aiCodingMentor.backendBaseUrl": {
@@ -114,7 +118,8 @@
     "watch": "node esbuild.js --watch",
     "compile": "node esbuild.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:live": "node tests/live-e2e.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",
