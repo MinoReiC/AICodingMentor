@@ -20,6 +20,28 @@ class OutputValidationResult:
 
 class OutputValidator:
     MAX_CODE_BLOCK_LINES = 5
+    LEVEL_1_DEBUG_SECTIONS = (
+        "Vị trí cần chú ý",
+        "Gợi ý từ AI",
+        "Câu hỏi định hướng",
+        "Việc bạn nên thử",
+    )
+    LEVEL_2_DEBUG_SECTIONS = (
+        "Nguyên nhân gốc rễ",
+        "Phân tích cơ chế lỗi",
+        "Kiến thức liên quan",
+        "Hướng khắc phục",
+        "Cách kiểm tra lại",
+    )
+    REQUIRED_DEBUG_SECTIONS = (
+        "1. Error Information",
+        "2. Root Cause",
+        "3. Original Code",
+        "4. Suggested Solution",
+        "5. Explanation",
+        "6. Test Cases",
+        "7. Validation Status",
+    )
 
     @staticmethod
     def _normalize_code(code: str) -> str:
@@ -369,12 +391,121 @@ class OutputValidator:
         return issues
 
     @classmethod
+    def _validate_debug_sections(
+        cls,
+        answer: str,
+    ) -> list[ValidationIssue]:
+        matches = {
+            heading: re.search(
+                rf"(?mi)^\s*###\s*{re.escape(heading)}\s*:?\s*$",
+                answer,
+            )
+            for heading in (*cls.REQUIRED_DEBUG_SECTIONS, "Note")
+        }
+        missing = [
+            heading
+            for heading in cls.REQUIRED_DEBUG_SECTIONS
+            if matches[heading] is None
+        ]
+        if missing:
+            return [
+                ValidationIssue(
+                    code="MISSING_REQUIRED_SECTIONS",
+                    message=(
+                        "Level 3 debug answers must include standalone "
+                        "headings in this order: "
+                        + ", ".join(cls.REQUIRED_DEBUG_SECTIONS)
+                        + ". Missing: "
+                        + ", ".join(missing)
+                        + "."
+                    ),
+                )
+            ]
+
+        positions = [
+            matches[heading].start()
+            for heading in cls.REQUIRED_DEBUG_SECTIONS
+        ]
+        note_match = matches["Note"]
+        if positions != sorted(positions) or (
+            note_match is not None and note_match.start() < positions[-1]
+        ):
+            return [
+                ValidationIssue(
+                    code="INVALID_SECTION_ORDER",
+                    message=(
+                        "Level 3 debug answer headings must appear in this "
+                        "order: "
+                        + ", ".join(cls.REQUIRED_DEBUG_SECTIONS)
+                        + ", with optional Lưu ý last."
+                    ),
+                )
+            ]
+
+        return []
+
+    @staticmethod
+    def _validate_bold_numbered_sections(
+        answer: str,
+        sections: tuple[str, ...],
+    ) -> list[ValidationIssue]:
+        matches = [
+            re.search(
+                rf"(?mi)^\s*\*\*\s*{index}\.\s*"
+                rf"{re.escape(section)}\s*\*\*\s*$",
+                answer,
+            )
+            for index, section in enumerate(sections, start=1)
+        ]
+        missing = [
+            f"{index}. {section}"
+            for index, (section, match) in enumerate(
+                zip(sections, matches),
+                start=1,
+            )
+            if match is None
+        ]
+        if missing:
+            expected = ", ".join(
+                f"**{index}. {section}**"
+                for index, section in enumerate(sections, start=1)
+            )
+            return [
+                ValidationIssue(
+                    code="MISSING_REQUIRED_SECTIONS",
+                    message=(
+                        "Debug answers must include these bold numbered "
+                        f"headings in order: {expected}. Missing: "
+                        + ", ".join(missing)
+                        + "."
+                    ),
+                )
+            ]
+
+        positions = [match.start() for match in matches if match is not None]
+        if positions != sorted(positions):
+            return [
+                ValidationIssue(
+                    code="INVALID_SECTION_ORDER",
+                    message=(
+                        "Debug answer headings must appear in the required "
+                        "numbered order."
+                    ),
+                )
+            ]
+
+        return []
+
+    @classmethod
     def validate(
         cls,
         answer: str,
         hint_level: HintLevel,
         original_code: str,
         suggested_code: str | None = None,
+        requires_debug_sections: bool = False,
+        requires_guided_question: bool = False,
+        required_sections: tuple[str, ...] = (),
     ) -> OutputValidationResult:
 
         if hint_level not in ("Level 1", "Level 2", "Level 3"):
@@ -410,16 +541,40 @@ class OutputValidator:
                 ),
             )
 
+        if hint_level == "Level 3" and requires_debug_sections:
+            issues = cls._validate_debug_sections(answer)
+            return OutputValidationResult(
+                is_valid=not issues,
+                issues=tuple(issues),
+            )
+
         if hint_level == "Level 3":
             return OutputValidationResult(is_valid=True)
 
         issues = []
+
+        if requires_guided_question and not re.search(r"[?？]", answer):
+            issues.append(
+                ValidationIssue(
+                    "MISSING_GUIDED_QUESTION",
+                    "Level 1 debug answers must include one concrete "
+                    "self-check question.",
+                )
+            )
 
         if suggested_code is not None:
             issues.append(
                 ValidationIssue(
                     "SUGGESTED_CODE_NOT_ALLOWED",
                     f"{hint_level} must not contain suggested_code.",
+                )
+            )
+
+        if required_sections:
+            issues.extend(
+                cls._validate_bold_numbered_sections(
+                    answer,
+                    required_sections,
                 )
             )
 

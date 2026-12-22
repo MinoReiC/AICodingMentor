@@ -12,14 +12,57 @@ Module này không cung cấp giao diện VS Code riêng.
 
 - Phân tích cú pháp và một số vấn đề semantic, logic, business, môi trường.
 - Nhận diagnostics, traceback và ngữ cảnh code từ Backend.
+- Nhận tối đa 6 file project được extension tự tìm, người dùng chọn hoặc cho
+  phép đọc để bổ sung ngữ cảnh cho LLM;
+  mỗi file tối đa 8 KB; tổng code chính và file bổ sung bị giới hạn 12 KB.
+- Nhận sơ đồ project gồm tối đa 80 đường dẫn (4 KB), không tự đọc nội dung
+  những file đó. Nếu cần thêm nội dung, LLM chỉ có thể yêu cầu tối đa 3 đường
+  dẫn chính xác từ sơ đồ qua `status=need_more_context`; extension sẽ xin phép
+  người dùng trước khi đọc file. Backend kiểm tra lại đường dẫn và lượt yêu cầu
+  ngữ cảnh chưa được lưu vào lịch sử hội thoại.
+- Trong luồng debug, Module 3 không yêu cầu chạy terminal và không đề xuất
+  lệnh. Người dùng có thể tự chạy chương trình rồi gửi traceback/output để
+  AI phân tích.
 - Nạp TXT/MD/PDF/DOCX (tối đa 10 MB), chia tài liệu thành chunks, tạo
   embedding và lưu vector cục bộ.
 - Truy xuất đoạn tài liệu liên quan rồi gửi cùng bằng chứng cho LLM.
 - Trả lời theo ba mức: gợi ý, giải thích và giải pháp.
+- Trả lời câu hỏi ngày/thứ bằng ngày hệ thống; tra cứu thời tiết hiện tại
+  theo thành phố người dùng nêu qua Open-Meteo. Nếu chưa có vị trí, hỏi lại
+  thành phố/khu vực; không suy đoán vị trí của người dùng.
+- Tra cứu thời tiết cần kết nối Internet. Chỉ tên thành phố được gửi tới
+  Open-Meteo để tìm tọa độ và dữ liệu dự báo; không cần API key.
+- Nhận diện một số câu xã giao ngắn (như lời chào, cảm ơn, hỏi thăm) để phản
+  hồi trực tiếp thay vì phân tích code đang mở; với các yêu cầu khác, ưu tiên
+  ý định trong câu nhắn và chỉ dùng findings liên quan.
+- Định tuyến tin nhắn thành debug, hỏi về code, yêu cầu tính năng, hỏi về
+  project, thời tiết, ngày/giờ, xã giao hoặc chung chung. Chỉ luồng debug chạy
+  analyzer tĩnh; câu hỏi không liên quan code không nhận code đang mở làm ngữ
+  cảnh và không trình bày findings tĩnh như nguyên nhân lỗi. Định tuyến dựa
+  trên nội dung tin nhắn và bằng chứng lỗi được gửi; trường hợp chưa rõ sẽ để
+  model trả lời theo câu hỏi thay vì tự kết luận là lỗi.
+- Trước khi gọi LLM, tổng hợp diagnostics, traceback và evidence từ các analyzer
+  thành findings có category, vị trí, confidence, trạng thái và nguồn bằng chứng.
+  Taxonomy gồm cú pháp, kiểu, tên chưa định nghĩa, runtime, logic, nghiệp vụ và
+  môi trường/phụ thuộc. LLM chỉ dùng findings này để giải thích; không tự tạo
+  hoặc nâng mức xác nhận. Phân tích heuristic là nghi vấn; trạng thái xác nhận
+  cần có lỗi IDE hoặc bằng chứng runtime phù hợp. Confidence là điểm heuristic,
+  chưa được hiệu chuẩn như xác suất thống kê.
 
-Analyzer là các bộ kiểm tra tĩnh/heuristic, không thực thi mọi chương trình và
-không đảm bảo phát hiện tất cả lỗi. Để xác định lỗi runtime cần diagnostics
-hoặc traceback; để đánh giá đúng sai theo business cần có SRS liên quan.
+Analyzer phân tích file code chính và các file project có nội dung được gửi
+trong request nếu phần mở rộng được hỗ trợ (`.py/.pyi`, `.java`,
+`.c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx`, `.js/.jsx/.mjs/.cjs`). Các import trỏ tới file đã phân tích được nối thành dependency
+evidence; với Python, analyzer kiểm tra thêm tên được import có khai báo ở
+top-level file đích hay không. Chỉ kết luận nghi vấn nếu thiếu symbol; không
+báo thiếu module chỉ vì nội dung module chưa được cung cấp. Các trường hợp
+dynamic import, re-export hoặc cấu trúc package phức tạp vẫn cần review thủ
+công; TypeScript chưa có analyzer tĩnh; sơ đồ đường dẫn đơn thuần không được
+coi là bằng chứng nội dung.
+Request API có giới hạn tổng payload 100 KB; giới hạn này là giới
+hạn truyền tải, không phải số token model chắc chắn có thể xử lý. Analyzer là
+các bộ kiểm tra tĩnh/heuristic, không thực thi mọi chương trình và không đảm bảo
+phát hiện tất cả lỗi. Để xác định lỗi runtime cần diagnostics hoặc traceback;
+để đánh giá đúng sai theo business cần có SRS liên quan.
 
 ## Yêu cầu
 
@@ -94,11 +137,19 @@ Sao chép `.env.example` thành `.env` và chỉnh khi cần:
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama API có thể truy cập từ Module 3 |
 | `OLLAMA_MODEL` | `qwen2.5-coder:3b` | Model cho Level 2 và Level 3 |
 | `OLLAMA_FAST_MODEL` | `qwen2.5-coder:1.5b` | Model cho Level 1 |
-| `OLLAMA_TIMEOUT` | `120` | Timeout gọi Ollama, tính bằng giây |
 | `OLLAMA_TEMPERATURE` | `0.2` | Temperature khi sinh câu trả lời |
 | `OLLAMA_NUM_PREDICT` | `192` (`512` trong `.env.example`) | Giới hạn token mặc định |
-| `ANALYSIS_TIMEOUT_SECONDS` | `100` | Deadline phân tích |
+| `OLLAMA_NUM_CTX` | `12288` | Cửa sổ ngữ cảnh Ollama; giá trị lớn hơn dùng thêm RAM/VRAM |
 
+Phân tích dùng giới hạn đầu ra riêng theo cấp độ: 256 token cho Level 1, 512
+cho Level 2 và 768 cho Level 3. Khi Ollama trả JSON không hợp lệ, tối đa hai
+lần thử lại sẽ tăng giới hạn đầu ra theo bội số và nhắc model hoàn tất JSON.
+
+Luồng phân tích không áp dụng timeout cứng; người dùng có thể dừng phân tích từ
+Extension. Kết nối health check vẫn có timeout riêng.
+
+Ollama nhận cấu hình cửa sổ ngữ cảnh `num_ctx` mặc định 12.288 token. Ngữ cảnh
+lớn hơn có thể tăng bộ nhớ và độ trễ; giảm `OLLAMA_NUM_CTX` nếu máy thiếu RAM.
 Model embedding hiện được đặt là `nomic-embed-text` trong
 `src/ai_engine/services/rag/embedding.py`.
 

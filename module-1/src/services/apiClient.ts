@@ -1,4 +1,5 @@
 import {
+  AnalysisValidation,
   AnalyzeDebugRequest,
   BackendHealthStatus,
   DebugAnalyzeResponse,
@@ -21,7 +22,7 @@ export interface MentorClientConfig {
   clientId?: string;
 }
 
-export const DEFAULT_ANALYZE_TIMEOUT_MS = 120_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 export const HEALTH_TIMEOUT_MS = 5_000;
 export const MAX_PAYLOAD_BYTES = 102_400;
 export const DEFAULT_MAX_CODE_LINES = 300;
@@ -101,7 +102,7 @@ export class MentorApiClient {
     const raw = this.getConfig().requestTimeoutMs;
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1000
       ? Math.floor(raw)
-      : DEFAULT_ANALYZE_TIMEOUT_MS;
+      : DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
   public async checkHealth(): Promise<BackendHealthStatus> {
@@ -257,8 +258,6 @@ export class MentorApiClient {
 
     const baseUrl = this.normalizeBaseUrl(backendBaseUrl);
     const endpoint = `${baseUrl}/api/v1/debug/analyze`;
-    const timeoutMs = this.getRequestTimeoutMs();
-
     const response = await this.fetchWithTimeoutAndAbort(
       endpoint,
       {
@@ -266,7 +265,7 @@ export class MentorApiClient {
         headers: this.buildHeaders(),
         body: serializedPayload,
       },
-      timeoutMs,
+      null,
       signal,
       baseUrl
     );
@@ -312,6 +311,30 @@ export class MentorApiClient {
     }
 
     return this.normalizeAnalyzeResponse(parsed, request.selected_level);
+  }
+
+  public async cancelAnalysis(requestId: string): Promise<void> {
+    const { useMockMode, backendBaseUrl } = this.getConfig();
+    if (useMockMode) {
+      return;
+    }
+
+    const baseUrl = this.normalizeBaseUrl(backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/debug/cancel/${encodeURIComponent(requestId)}`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+      },
+      5_000,
+      undefined,
+      baseUrl
+    );
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
   }
 
   public async listSessions(
@@ -427,6 +450,7 @@ export class MentorApiClient {
         content: String(m.content ?? m.answer ?? m.message ?? ''),
         suggested_code:
           typeof m.suggested_code === 'string' ? m.suggested_code : null,
+        target_range: this.normalizeTargetRange(m.target_range),
         references: this.normalizeReferences(m.references),
         created_at: typeof m.created_at === 'string' ? m.created_at : undefined,
       }));
@@ -494,7 +518,7 @@ export class MentorApiClient {
   private async fetchWithTimeoutAndAbort(
     endpoint: string,
     init: RequestInit,
-    timeoutMs: number,
+    timeoutMs: number | null,
     externalSignal: AbortSignal | undefined,
     baseUrl: string
   ): Promise<Response> {
@@ -512,10 +536,13 @@ export class MentorApiClient {
     let timedOut = false;
     let userAborted = false;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      combinedController.abort();
-    }, timeoutMs);
+    const timer =
+      timeoutMs === null
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            combinedController.abort();
+          }, timeoutMs);
 
     const onExternalAbort = () => {
       userAborted = true;
@@ -538,9 +565,9 @@ export class MentorApiClient {
           false
         );
       }
-      if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+      if (timedOut) {
         throw new ApiClientError(
-          `Hết thời gian chờ phản hồi từ Backend (quá ${Math.round(timeoutMs / 1000)} giây).`,
+          `Hết thời gian chờ phản hồi từ Backend (quá ${Math.round((timeoutMs ?? 0) / 1000)} giây).`,
           'TIMEOUT',
           504,
           'TIMEOUT',
@@ -556,7 +583,9 @@ export class MentorApiClient {
         true
       );
     } finally {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+      }
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
@@ -704,10 +733,31 @@ export class MentorApiClient {
     fallbackLevel: PedagogicalLevel
   ): DebugAnalyzeResponse {
     const level = this.normalizeLevelValue(raw.level ?? fallbackLevel);
+    const targetRange = this.normalizeTargetRange(raw.target_range);
+    const hasInvalidTargetRange =
+      raw.target_range !== undefined &&
+      raw.target_range !== null &&
+      targetRange === null;
     const suggestedCode =
-      level === 'SOLUTION' && typeof raw.suggested_code === 'string'
+      level === 'SOLUTION' &&
+      !hasInvalidTargetRange &&
+      typeof raw.suggested_code === 'string'
         ? raw.suggested_code
         : null;
+    const confidence =
+      typeof raw.confidence === 'number' &&
+      Number.isFinite(raw.confidence) &&
+      raw.confidence >= 0 &&
+      raw.confidence <= 1
+        ? raw.confidence
+        : null;
+    const analysisLimitations = Array.isArray(raw.analysis_limitations)
+      ? raw.analysis_limitations.filter(
+          (item): item is string =>
+            typeof item === 'string' && item.trim().length > 0
+        )
+      : [];
+    const validation = this.normalizeAnalysisValidation(raw.validation);
 
     return {
       request_id: raw.request_id,
@@ -716,8 +766,71 @@ export class MentorApiClient {
       level,
       answer: raw.answer,
       suggested_code: suggestedCode,
+      target_range: targetRange,
+      target_range_invalid: hasInvalidTargetRange,
+      confidence,
+      analysis_limitations: analysisLimitations,
+      validation,
+      findings: Array.isArray(raw.findings) ? raw.findings : [],
       references: this.normalizeReferences(raw.references),
+      required_context: Array.isArray(raw.required_context)
+        ? raw.required_context.filter(
+            (path): path is string => typeof path === 'string'
+          )
+        : [],
+      terminal_command:
+        typeof raw.terminal_command === 'string'
+          ? raw.terminal_command
+          : null,
       error: raw.error ?? null,
+    };
+  }
+
+  private normalizeAnalysisValidation(
+    value: unknown
+  ): AnalysisValidation | null {
+    if (!value || typeof value !== 'object') {
+      return null;
+    }
+    const validation = value as Record<string, unknown>;
+    if (
+      (validation.status !== 'passed' && validation.status !== 'failed') ||
+      typeof validation.retries !== 'number' ||
+      !Number.isInteger(validation.retries) ||
+      validation.retries < 0
+    ) {
+      return null;
+    }
+    return {
+      status: validation.status,
+      retries: validation.retries,
+    };
+  }
+
+  private normalizeTargetRange(
+    value: unknown
+  ): DebugAnalyzeResponse['target_range'] {
+    if (!value || typeof value !== 'object') {
+      return null;
+    }
+    const target = value as Record<string, unknown>;
+    const startLine = target.start_line;
+    const endLine = target.end_line;
+    if (
+      typeof target.relative_path !== 'string' ||
+      typeof startLine !== 'number' ||
+      typeof endLine !== 'number' ||
+      !Number.isInteger(startLine) ||
+      !Number.isInteger(endLine) ||
+      startLine < 1 ||
+      endLine < startLine
+    ) {
+      return null;
+    }
+    return {
+      relative_path: target.relative_path,
+      start_line: startLine,
+      end_line: endLine,
     };
   }
 

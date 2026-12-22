@@ -102,6 +102,14 @@ class AstSymbolExtractor:
             if symbol.kind in {"class", "function", "method"}:
                 current_scope = symbol.qualified_name
 
+        if self._language == "python" and node.type == "for_statement":
+            self._symbols.extend(
+                self._build_python_for_targets(
+                    node=node,
+                    parent_scope=parent_scope,
+                )
+            )
+
         for child in node.children:
             self._visit(
                 node=child,
@@ -225,6 +233,48 @@ class AstSymbolExtractor:
             parent_symbol=parent_scope,
             location=self._create_location(left_node),
         )
+
+    def _build_python_for_targets(
+        self,
+        node,
+        parent_scope: str | None,
+    ) -> list[CodeSymbol]:
+        target = node.child_by_field_name("left")
+        if target is None:
+            return []
+
+        targets = []
+        stack = [target]
+        while stack:
+            current = stack.pop()
+            if current.type == "identifier":
+                targets.append(current)
+            elif current.type in {
+                "pattern_list",
+                "tuple_pattern",
+                "list_pattern",
+            }:
+                stack.extend(reversed(current.named_children))
+
+        symbols = []
+        for target in targets:
+            name = self._node_text(target)
+            if not name:
+                continue
+
+            symbols.append(
+                CodeSymbol(
+                    name=name,
+                    kind="variable",
+                    qualified_name=(
+                        f"{parent_scope}.{name}" if parent_scope else name
+                    ),
+                    parent_symbol=parent_scope,
+                    location=self._create_location(target),
+                )
+            )
+
+        return symbols
 
     def _extract_name(self, node) -> str | None:
         """

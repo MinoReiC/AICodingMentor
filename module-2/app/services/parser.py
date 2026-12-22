@@ -94,7 +94,7 @@ def extract_code_window(
     code: str,
     file_context: FileContext | None,
     error_line: int | None,
-    max_lines: int = 150,
+    max_lines: int = 300,
     context_radius: int = 20,
 ) -> tuple[str, int]:
     if not code:

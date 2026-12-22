@@ -101,8 +101,17 @@ class SemanticReferenceAnalyzer:
         )
 
         # 4. Detect references that cannot be resolved.
+        builtin_names = getattr(
+            self.reference_extractor,
+            "BUILTIN_NAMES",
+            frozenset(),
+        )
         diagnostics = self.undefined_symbol_detector.detect(
-            scoped_references
+            [
+                reference
+                for reference in scoped_references
+                if reference.name not in builtin_names
+            ]
         )
 
         return SemanticReferenceAnalysis(

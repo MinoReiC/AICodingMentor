@@ -1,4 +1,6 @@
 
+import pytest
+
 from ai_engine.services.guardrails.output_validator import (
     OutputValidator,
 )
@@ -20,6 +22,18 @@ def test_level_1_accepts_normal_explanation():
 
     assert result.is_valid is True
     assert result.issues == ()
+
+
+def test_level_1_debug_rejects_answer_without_guided_question():
+    result = OutputValidator.validate(
+        answer="Hãy kiểm tra giới hạn vòng lặp vì chỉ số có thể vượt danh sách.",
+        hint_level="Level 1",
+        original_code=ORIGINAL_CODE,
+        requires_guided_question=True,
+    )
+
+    assert not result.is_valid
+    assert result.issues[0].code == "MISSING_GUIDED_QUESTION"
 
 
 def test_level_2_rejects_new_multiline_code():
@@ -149,6 +163,116 @@ for i in range(len(arr)):
     )
 
     assert result.is_valid is True
+
+
+def test_level_3_debug_requires_all_solution_sections_in_order():
+    result = OutputValidator.validate(
+        answer="Lỗi do cách tính tổng chưa đúng.",
+        hint_level="Level 3",
+        original_code=ORIGINAL_CODE,
+        requires_debug_sections=True,
+    )
+
+    assert not result.is_valid
+    assert result.issues[0].code == "MISSING_REQUIRED_SECTIONS"
+
+
+def test_level_3_debug_accepts_required_solution_sections():
+    result = OutputValidator.validate(
+        answer=(
+            "### 1. Error Information\nLỗi logic.\n\n"
+            "### 2. Root Cause\nMẫu số không cùng tập dữ liệu.\n\n"
+            "### 3. Original Code\nĐoạn code gốc.\n\n"
+            "### 4. Suggested Solution\nDùng cùng tập dữ liệu.\n\n"
+            "### 5. Explanation\nTử số và mẫu số cùng tính số dương.\n\n"
+            "### 6. Test Cases\nKiểm tra dữ liệu có số dương.\n\n"
+            "### 7. Validation Status\nChưa chạy kiểm thử."
+        ),
+        hint_level="Level 3",
+        original_code=ORIGINAL_CODE,
+        requires_debug_sections=True,
+    )
+
+    assert result.is_valid
+
+
+@pytest.mark.parametrize(
+    ("hint_level", "sections", "requires_guided_question"),
+    [
+        (
+            "Level 1",
+            (
+                "Vị trí cần chú ý",
+                "Gợi ý từ AI",
+                "Câu hỏi định hướng",
+                "Việc bạn nên thử",
+            ),
+            True,
+        ),
+        (
+            "Level 2",
+            (
+                "Nguyên nhân gốc rễ",
+                "Phân tích cơ chế lỗi",
+                "Kiến thức liên quan",
+                "Hướng khắc phục",
+                "Cách kiểm tra lại",
+            ),
+            False,
+        ),
+    ],
+)
+def test_debug_levels_accept_required_bold_sections(
+    hint_level,
+    sections,
+    requires_guided_question,
+):
+    answer = "\n\n".join(
+        f"**{index}. {section}**\nNội dung dựa trên code."
+        for index, section in enumerate(sections, start=1)
+    )
+    if requires_guided_question:
+        answer = answer.replace(
+            "Nội dung dựa trên code.",
+            "Bạn có thể kiểm tra giá trị này không?",
+            1,
+        )
+
+    result = OutputValidator.validate(
+        answer=answer,
+        hint_level=hint_level,
+        original_code=ORIGINAL_CODE,
+        requires_guided_question=requires_guided_question,
+        required_sections=sections,
+    )
+
+    assert result.is_valid
+
+
+def test_level_2_debug_rejects_missing_required_section():
+    result = OutputValidator.validate(
+        answer=(
+            "**1. Nguyên nhân gốc rễ**\nNguyên nhân.\n"
+            "**2. Phân tích cơ chế lỗi**\nCơ chế.\n"
+            "**3. Kiến thức liên quan**\nIndex."
+        ),
+        hint_level="Level 2",
+        original_code=ORIGINAL_CODE,
+        required_sections=OutputValidator.LEVEL_2_DEBUG_SECTIONS,
+    )
+
+    assert not result.is_valid
+    assert result.issues[0].code == "MISSING_REQUIRED_SECTIONS"
+
+
+def test_level_3_non_debug_answer_does_not_require_solution_sections():
+    result = OutputValidator.validate(
+        answer="Đây là câu trả lời thông thường.",
+        hint_level="Level 3",
+        original_code=ORIGINAL_CODE,
+    )
+
+    assert result.is_valid
 
 
 def test_normal_prose_with_keywords_is_allowed():

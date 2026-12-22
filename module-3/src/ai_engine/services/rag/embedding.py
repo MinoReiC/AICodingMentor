@@ -15,7 +15,6 @@ class OllamaEmbedding:
         settings = get_settings()
         self.base_url = settings.ollama_base_url
         self.model = "nomic-embed-text"
-        self.timeout = settings.ollama_timeout
 
     async def embed(self, text: str) -> list[float]:
         if not text or not text.strip():
@@ -27,9 +26,7 @@ class OllamaEmbedding:
         }
 
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout
-            ) as client:
+            async with httpx.AsyncClient(timeout=None) as client:
                 response = await client.post(
                     f"{self.base_url}/api/embed",
                     json=payload,

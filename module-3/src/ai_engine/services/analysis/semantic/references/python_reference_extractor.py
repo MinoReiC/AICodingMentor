@@ -1,4 +1,6 @@
 
+import builtins
+
 from tree_sitter import Node
 
 from ai_engine.services.analysis.semantic.references.base_reference_extractor import (
@@ -7,6 +9,8 @@ from ai_engine.services.analysis.semantic.references.base_reference_extractor im
 
 
 class PythonReferenceExtractor(BaseReferenceExtractor):
+    BUILTIN_NAMES = frozenset(builtins.__dict__)
+
     DECLARATION_TYPES = {
         "function_definition",
         "class_definition",

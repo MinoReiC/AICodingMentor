@@ -17,10 +17,9 @@ class Settings:
     ollama_base_url: str
     ollama_model: str
     ollama_fast_model: str
-    ollama_timeout: float
     ollama_temperature: float
     ollama_num_predict: int
-    analysis_timeout_seconds: float
+    ollama_num_ctx: int
 
     def __post_init__(self):
         parsed_url = urlparse(self.ollama_base_url)
@@ -31,14 +30,11 @@ class Settings:
         if not parsed_url.netloc:
             raise ValueError("OLLAMA_BASE_URL is invalid")
 
-        if self.ollama_timeout <= 0:
-            raise ValueError("OLLAMA_TIMEOUT must be positive")
-
         if self.ollama_num_predict <= 0:
             raise ValueError("OLLAMA_NUM_PREDICT must be positive")
 
-        if self.analysis_timeout_seconds <= 0:
-            raise ValueError("ANALYSIS_TIMEOUT_SECONDS must be positive")
+        if not 1024 <= self.ollama_num_ctx <= 32768:
+            raise ValueError("OLLAMA_NUM_CTX must be between 1024 and 32768")
 
         if not 0 <= self.ollama_temperature <= 2:
             raise ValueError("OLLAMA_TEMPERATURE must be between 0 and 2")
@@ -56,10 +52,7 @@ def get_settings() -> Settings:
         ollama_fast_model=os.getenv(
             "OLLAMA_FAST_MODEL", "qwen2.5-coder:1.5b"
         ),
-        ollama_timeout=float(os.getenv("OLLAMA_TIMEOUT", "120")),
         ollama_temperature=float(os.getenv("OLLAMA_TEMPERATURE", "0.2")),
         ollama_num_predict=int(os.getenv("OLLAMA_NUM_PREDICT", "192")),
-        analysis_timeout_seconds=float(
-            os.getenv("ANALYSIS_TIMEOUT_SECONDS", "100")
-        ),
+        ollama_num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "12288")),
     )

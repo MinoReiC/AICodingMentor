@@ -13,6 +13,14 @@ const DB_CONNECTION_STRING_REGEX =
 const ENV_SECRET_REGEX =
   /(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|APIKEY|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|TOKEN|CREDENTIAL)[A-Z0-9_]*\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"\r\n]+)/gi;
 
+export function redactSensitiveText(rawText: string): string {
+  return rawText
+    .replace(DB_CONNECTION_STRING_REGEX, '[REDACTED]')
+    .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]')
+    .replace(KNOWN_API_KEY_REGEX, '[REDACTED]')
+    .replace(ENV_SECRET_REGEX, '$1[REDACTED]');
+}
+
 /**
  * Strips ANSI escape sequences, redacts sensitive tokens/secrets/DB URIs,
  * and caps the terminal log to the last 50 lines and 4,000 characters.
@@ -31,11 +39,7 @@ export function sanitizeTerminalLog(rawLog: string | null | undefined): string |
     return null;
   }
 
-  cleaned = cleaned
-    .replace(DB_CONNECTION_STRING_REGEX, '[REDACTED]')
-    .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]')
-    .replace(KNOWN_API_KEY_REGEX, '[REDACTED]')
-    .replace(ENV_SECRET_REGEX, '$1[REDACTED]');
+  cleaned = redactSensitiveText(cleaned);
 
   const lines = cleaned.split(/\r?\n/);
   const tailLines =

@@ -1,12 +1,18 @@
 import asyncio
 import ast
+import html
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 
-from ai_engine.core.config import get_settings
-from ai_engine.schemas.analysis_response import Finding
+from ai_engine.schemas.analysis_request import ParsedError
+from ai_engine.schemas.analysis_response import (
+    ErrorLocation,
+    Finding,
+    TargetRange,
+)
 from ai_engine.schemas.code_analysis import (
     CodeDiagnostic,
     CodeFileAnalysis,
@@ -27,8 +33,26 @@ from ai_engine.services.analysis.evidence import (
     calibrate_findings,
     editor_diagnostics_to_code_diagnostics,
 )
+from ai_engine.services.analysis.error_classifier import (
+    classify_findings,
+    deduplicate_findings,
+)
+from ai_engine.services.analysis.project_analysis import (
+    analyze_cross_file_imports,
+    analyze_related_files,
+)
 from ai_engine.services.analysis.external.external_environment_analyzer import (
     ExternalEnvironmentAnalyzer,
+)
+from ai_engine.services.analysis.intent_router import (
+    AnalysisIntent,
+    normalize_message,
+    route_intent,
+)
+from ai_engine.services.weather import (
+    WeatherService,
+    WeatherServiceError,
+    extract_weather_location,
 )
 from ai_engine.services.analysis.logic.condition_analyzer import (
     ConditionAnalyzer,
@@ -62,13 +86,39 @@ from ai_engine.services.analysis.semantic.semantic_reference_analyzer import (
 from ai_engine.services.analysis.semantic.undefined_symbol_detector import (
     UndefinedSymbolDetector,
 )
+from ai_engine.services.guardrails.output_validator import OutputValidator
 from ai_engine.services.llm.generator import GeneratedAnalysis, LLMGenerator
 from ai_engine.services.rag.pipeline import RAGPipeline, RAGPipelineError
 
 logger = logging.getLogger(__name__)
 
-ANALYSIS_DEADLINE_SECONDS = get_settings().analysis_timeout_seconds
 MAX_EVIDENCE_ITEMS = 12
+
+
+def _social_response(message: str) -> str | None:
+    normalized = normalize_message(message)
+
+    responses = {
+        "xin chao": "Chào bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "chao": "Chào bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "chao ban": "Chào bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "hello": "Hello bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "hello ban": "Hello bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "hi": "Chào bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "hey": "Chào bạn! Hôm nay mình có thể giúp gì cho bạn?",
+        "alo": "Mình đây! Bạn cần mình giúp gì nào?",
+        "cam on": "Không có gì nha! Bạn cứ nói điều bạn đang cần, mình sẽ cố gắng hỗ trợ.",
+        "cam on ban": "Không có gì nha! Bạn cứ nói điều bạn đang cần, mình sẽ cố gắng hỗ trợ.",
+        "ban khoe khong": "Mình vẫn ổn và sẵn sàng hỗ trợ bạn. Còn bạn thì sao?",
+        "hom nay the nao": "Mình vẫn ổn, cảm ơn bạn! Hôm nay bạn muốn cùng mình làm gì?",
+        "hom nay the nao ban": "Mình vẫn ổn, cảm ơn bạn! Hôm nay bạn muốn cùng mình làm gì?",
+        "ban lam duoc gi": (
+            "Mình có thể cùng bạn tìm hiểu code, lần theo lỗi, giải thích "
+            "cấu trúc project nhiều file hoặc bàn cách triển khai tính năng. "
+            "Bạn cứ mô tả điều mình muốn làm theo cách tự nhiên nhé."
+        ),
+    }
+    return responses.get(normalized)
 
 
 @dataclass(frozen=True)
@@ -85,6 +135,225 @@ class AnalysisPipelineResult:
     retrieved_chunks: list[dict[str, Any]]
     findings: list[Finding]
     limitations: list[str]
+
+
+def _fast_python_syntax_hint(
+    debug_case: DebugCase,
+) -> AnalysisPipelineResult | None:
+    if (
+        debug_case.hint_level != "Level 1"
+        or debug_case.language.casefold() != "python"
+    ):
+        return None
+
+    try:
+        ast.parse(debug_case.code_context.content)
+    except SyntaxError as syntax_error:
+        if syntax_error.lineno is None:
+            return None
+
+        line = (
+            debug_case.code_context.start_line
+            + syntax_error.lineno
+            - 1
+        )
+        syntax_diagnostic = next(
+            (
+                item
+                for item in debug_case.raw_diagnostics
+                if _is_matching_syntax_diagnostic(item, line)
+            ),
+            None,
+        )
+        if syntax_diagnostic is None:
+            return None
+
+        diagnostic_message = str(
+            syntax_diagnostic.get("message") or syntax_error.msg
+        )
+        source = str(syntax_diagnostic.get("source") or "Python parser")
+        is_missing_colon = (
+            "expected ':'" in syntax_error.msg.casefold()
+            or "expected ':'" in diagnostic_message.casefold()
+        )
+        if is_missing_colon:
+            source_line = (syntax_error.text or "").strip()
+            source_line = html.escape(source_line[:120], quote=False)
+            source_line = re.sub(
+                r"([\\`*_{}\[\]()#+\-.!|])",
+                r"\\\1",
+                source_line,
+            )
+            hint = (
+                "Câu lệnh này đang thiếu dấu hai chấm ở cuối để bắt đầu khối lệnh. "
+                "Hãy kiểm tra token cuối dòng."
+            )
+            question = (
+                "Dấu câu nào cần ở cuối câu lệnh này trước khi bắt đầu phần thụt lề?"
+            )
+            next_step = (
+                f"Kiểm tra lại dòng {line}, rồi chạy lại để xác nhận Pylance "
+                "không còn báo lỗi."
+            )
+            location = (
+                f"Dòng {line}, câu lệnh {source_line}."
+                if source_line
+                else f"Dòng {line}, tại câu lệnh mở đầu khối."
+            )
+        else:
+            hint = (
+                f"{source} xác nhận lỗi cú pháp tại dòng {line}: "
+                f"{diagnostic_message}. Hãy kiểm tra token được diagnostic "
+                "chỉ ra trước khi xét logic chương trình."
+            )
+            question = (
+                "Diagnostic đang yêu cầu hoặc đánh dấu token nào tại vị trí này?"
+            )
+            next_step = (
+                f"Kiểm tra token quanh dòng {line}, sau đó để Pylance phân tích lại."
+            )
+            location = f"Dòng {line}, tại tiêu đề câu lệnh."
+
+        parsed_error = ParsedError(
+            error_category="SYNTAX",
+            error_type=source,
+            error_message=diagnostic_message,
+            error_line=line,
+        )
+        code = syntax_diagnostic.get("code")
+        finding = Finding(
+            category="SYNTAX",
+            error_type="SyntaxError",
+            error_code=str(code) if code is not None else None,
+            error_location=ErrorLocation(
+                relative_path=debug_case.code_context.relative_path,
+                line=line,
+            ),
+            root_cause=(
+                f"Python parser báo lỗi cú pháp tại dòng {line}: "
+                f"{diagnostic_message}"
+            ),
+            finding_status="CONFIRMED",
+            confidence=0.99,
+            evidence=[diagnostic_message],
+            sources=["editor_diagnostic", "python_parser"],
+        )
+        fast_case = debug_case.model_copy(
+            update={
+                "parsed_error": parsed_error,
+                "analysis_findings": [finding],
+            }
+        )
+        answer = (
+            f"**1. Vị trí cần chú ý**\n"
+            f"{location}\n\n"
+            f"**2. Gợi ý từ AI**\n{hint}\n\n"
+            f"**3. Câu hỏi định hướng**\n{question}\n\n"
+            f"**4. Việc bạn nên thử**\n{next_step}"
+        )
+        answer = LLMGenerator._format_debug_answer(answer, fast_case)
+        validation = OutputValidator.validate(
+            answer=answer,
+            hint_level=debug_case.hint_level,
+            original_code=debug_case.code_context.content,
+            requires_guided_question=True,
+            required_sections=OutputValidator.LEVEL_1_DEBUG_SECTIONS,
+        )
+        if not validation.is_valid:
+            logger.warning(
+                "Fast syntax hint failed output validation for request %s: %s",
+                debug_case.request_id,
+                [issue.code for issue in validation.issues],
+            )
+            return None
+
+        return AnalysisPipelineResult(
+            debug_case=fast_case,
+            generated=GeneratedAnalysis(
+                answer=answer,
+                confidence=0.99,
+            ),
+            retrieved_chunks=[],
+            findings=[finding],
+            limitations=[],
+        )
+
+    return None
+
+
+def _is_matching_syntax_diagnostic(
+    diagnostic: dict[str, Any],
+    line: int,
+) -> bool:
+    severity = str(diagnostic.get("severity") or "").casefold()
+    diagnostic_line = diagnostic.get("line")
+    if diagnostic_line is None:
+        diagnostic_line = diagnostic.get("start_line")
+    if (
+        severity != "error"
+        or isinstance(diagnostic_line, bool)
+        or diagnostic_line != line
+    ):
+        return False
+
+    diagnostic_text = " ".join(
+        str(value or "")
+        for value in (
+            diagnostic.get("source"),
+            diagnostic.get("code"),
+            diagnostic.get("message"),
+        )
+    ).casefold()
+    return any(
+        marker in diagnostic_text
+        for marker in (
+            "syntax",
+            "parse error",
+            "expected ':'",
+            'expected ":"',
+            "unexpected token",
+        )
+    )
+
+
+def _guards_len_division_for_empty_input(
+    function: ast.FunctionDef,
+    division: ast.BinOp,
+    parameter: str,
+) -> bool:
+    def is_non_empty_test(test: ast.expr) -> bool:
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return False
+        if not isinstance(test.left, ast.Call):
+            return False
+        if (
+            not isinstance(test.left.func, ast.Name)
+            or test.left.func.id != "len"
+            or len(test.left.args) != 1
+            or not isinstance(test.left.args[0], ast.Name)
+            or test.left.args[0].id != parameter
+        ):
+            return False
+        if len(test.comparators) != 1:
+            return False
+        comparator = test.comparators[0]
+        if not isinstance(comparator, ast.Constant) or comparator.value != 0:
+            return False
+        return isinstance(test.ops[0], (ast.Gt, ast.NotEq))
+
+    for branch in ast.walk(function):
+        if not isinstance(branch, (ast.If, ast.IfExp)):
+            continue
+        if not is_non_empty_test(branch.test):
+            continue
+        bodies = branch.body if isinstance(branch.body, list) else [branch.body]
+        if any(
+            node is division
+            for body in bodies
+            for node in ast.walk(body)
+        ):
+            return True
+    return False
 
 
 def _fast_zero_division_analysis(
@@ -142,6 +411,13 @@ def _fast_zero_division_analysis(
             continue
 
         average_parameter = average_division.right.args[0].id
+        if _guards_len_division_for_empty_input(
+            function,
+            average_division,
+            average_parameter,
+        ):
+            continue
+
         runtime_matches = has_runtime_error
         if runtime_matches and error and error.error_line is not None:
             relative_error_line = (
@@ -202,6 +478,9 @@ def _fast_zero_division_analysis(
                 confidence=0.99,
             )
 
+        if debug_case.hint_level == "Level 3":
+            return None
+
         lines = debug_case.code_context.content.splitlines()
         body = function.body
         insertion_line = body[0].lineno - 1
@@ -249,6 +528,15 @@ def _fast_zero_division_analysis(
             ),
             confidence=0.99,
             suggested_code=suggested_code,
+            target_range=(
+                TargetRange(
+                    relative_path=debug_case.code_context.relative_path,
+                    start_line=debug_case.code_context.start_line,
+                    end_line=debug_case.code_context.end_line,
+                )
+                if debug_case.code_context.relative_path
+                else None
+            ),
         )
 
     return None
@@ -257,7 +545,10 @@ def _fast_zero_division_analysis(
 def _fast_parameter_zero_division_analysis(
     debug_case: DebugCase,
 ) -> GeneratedAnalysis | None:
-    if debug_case.language.lower() != "python":
+    if (
+        debug_case.language.lower() != "python"
+        or debug_case.hint_level == "Level 3"
+    ):
         return None
 
     error = debug_case.parsed_error
@@ -419,6 +710,15 @@ def _fast_parameter_zero_division_analysis(
                 ),
                 confidence=0.99,
                 suggested_code=suggested_code,
+                target_range=(
+                    TargetRange(
+                        relative_path=debug_case.code_context.relative_path,
+                        start_line=debug_case.code_context.start_line,
+                        end_line=debug_case.code_context.end_line,
+                    )
+                    if debug_case.code_context.relative_path
+                    else None
+                ),
             )
 
     return None
@@ -690,13 +990,35 @@ def _run_semantic_analysis(
 
     source = code.encode("utf-8")
     tree = Pack.default().parser(language).parse(source)
-    symbols = analysis.symbols or AstSymbolExtractor().extract(
+    extracted_symbols = AstSymbolExtractor().extract(
         root_node=tree.root_node,
         source=source,
         language=language,
         relative_path=relative_path,
         line_offset=line_offset,
     )
+    symbols = list(analysis.symbols)
+    existing_symbol_keys = {
+        (
+            symbol.name,
+            symbol.kind,
+            symbol.qualified_name,
+            symbol.location.start_line if symbol.location else None,
+            symbol.location.start_column if symbol.location else None,
+        )
+        for symbol in symbols
+    }
+    for symbol in extracted_symbols:
+        key = (
+            symbol.name,
+            symbol.kind,
+            symbol.qualified_name,
+            symbol.location.start_line if symbol.location else None,
+            symbol.location.start_column if symbol.location else None,
+        )
+        if key not in existing_symbol_keys:
+            symbols.append(symbol)
+            existing_symbol_keys.add(key)
 
     analysis.symbols = symbols
     scope_analyzer = ScopeAnalyzer()
@@ -809,22 +1131,157 @@ class AnalysisPipeline:
         static_analysis_runner: Callable[..., StaticAnalysisResult] = (
             run_static_analysis
         ),
+        weather_service: WeatherService | None = None,
     ) -> None:
         self.rag_pipeline = rag_pipeline
         self.generator = generator
         self.static_analysis_runner = static_analysis_runner
+        self.weather_service = weather_service or WeatherService()
 
     async def analyze(self, debug_case: DebugCase) -> AnalysisPipelineResult:
-        try:
-            async with asyncio.timeout(ANALYSIS_DEADLINE_SECONDS):
-                return await self._analyze(debug_case)
-        except TimeoutError as exc:
-            raise AnalysisDeadlineExceeded(
-                "AI analysis exceeded the internal deadline of "
-                f"{ANALYSIS_DEADLINE_SECONDS} seconds."
-            ) from exc
+        intent = route_intent(debug_case)
+        if intent == AnalysisIntent.DATE_TIME:
+            return self._date_time_response(debug_case)
+        if intent == AnalysisIntent.WEATHER:
+            return await self._weather_response(debug_case)
+        social_answer = _social_response(debug_case.user_message)
+        if social_answer is not None:
+            return AnalysisPipelineResult(
+                debug_case=debug_case,
+                generated=GeneratedAnalysis(
+                    answer=social_answer,
+                    confidence=1.0,
+                ),
+                retrieved_chunks=[],
+                findings=[],
+                limitations=[],
+            )
+        if intent != AnalysisIntent.DEBUG:
+            return await self._analyze_without_static_findings(
+                debug_case,
+                intent,
+            )
+        return await self._analyze(debug_case)
+
+    @staticmethod
+    def _date_time_response(
+        debug_case: DebugCase,
+    ) -> AnalysisPipelineResult:
+        now = datetime.now().astimezone()
+        weekdays = (
+            "Thứ Hai",
+            "Thứ Ba",
+            "Thứ Tư",
+            "Thứ Năm",
+            "Thứ Sáu",
+            "Thứ Bảy",
+            "Chủ Nhật",
+        )
+        return AnalysisPipelineResult(
+            debug_case=debug_case,
+            generated=GeneratedAnalysis(
+                answer=(
+                    f"Hôm nay là {weekdays[now.weekday()]}, "
+                    f"ngày {now:%d/%m/%Y}."
+                ),
+                confidence=1.0,
+            ),
+            retrieved_chunks=[],
+            findings=[],
+            limitations=[],
+        )
+
+    async def _weather_response(
+        self,
+        debug_case: DebugCase,
+    ) -> AnalysisPipelineResult:
+        location = extract_weather_location(debug_case.user_message)
+        if location is None:
+            answer = "Bạn muốn xem thời tiết ở thành phố hoặc khu vực nào?"
+            confidence = 1.0
+            limitations = []
+        else:
+            try:
+                answer = await self.weather_service.current_weather(location)
+                confidence = 1.0
+                limitations = []
+            except WeatherServiceError as exc:
+                logger.warning(
+                    "Weather lookup failed for request %s (%s)",
+                    debug_case.request_id,
+                    type(exc).__name__,
+                )
+                answer = (
+                    "Mình chưa lấy được dữ liệu thời tiết hiện tại. "
+                    f"{exc}"
+                )
+                confidence = None
+                limitations = [str(exc)]
+
+        return AnalysisPipelineResult(
+            debug_case=debug_case,
+            generated=GeneratedAnalysis(
+                answer=answer,
+                confidence=confidence,
+            ),
+            retrieved_chunks=[],
+            findings=[],
+            limitations=limitations,
+        )
+
+    async def _analyze_without_static_findings(
+        self,
+        debug_case: DebugCase,
+        intent: AnalysisIntent,
+    ) -> AnalysisPipelineResult:
+        retrieved_chunks: list[dict[str, Any]] = []
+        retrieved_context = ""
+        limitations: list[str] = []
+        if (
+            debug_case.use_user_docs
+            and intent
+            in {
+                AnalysisIntent.CODE_QUESTION,
+                AnalysisIntent.FEATURE_REQUEST,
+                AnalysisIntent.PROJECT_QUESTION,
+            }
+        ):
+            try:
+                retrieved_chunks = await self.rag_pipeline.retrieve_context(
+                    session_id=str(debug_case.session_id),
+                    query=debug_case.user_message,
+                    top_k=5,
+                )
+                retrieved_context = _format_retrieved_context(retrieved_chunks)
+            except RAGPipelineError:
+                logger.warning(
+                    "RAG retrieval failed for request %s; continuing without RAG",
+                    debug_case.request_id,
+                )
+                limitations.append(
+                    "Không thể truy xuất tài liệu tham khảo. "
+                    "Câu trả lời sẽ tiếp tục không có ngữ cảnh RAG."
+                )
+        generated = await self.generator.generate(
+            debug_case=debug_case,
+            retrieved_context=retrieved_context or None,
+        )
+        return AnalysisPipelineResult(
+            debug_case=debug_case,
+            generated=generated,
+            retrieved_chunks=retrieved_chunks,
+            findings=[],
+            limitations=[
+                *limitations,
+                *generated.analysis_limitations,
+            ],
+        )
 
     async def _analyze(self, debug_case: DebugCase) -> AnalysisPipelineResult:
+        fast_syntax_result = _fast_python_syntax_hint(debug_case)
+        if fast_syntax_result is not None:
+            return fast_syntax_result
+
         try:
             static_result = await asyncio.to_thread(
                 self.static_analysis_runner,
@@ -848,10 +1305,29 @@ class AnalysisPipeline:
                     f"Phân tích sẽ tiếp tục ({type(exc).__name__})."
                 ],
             )
+        related_result = await asyncio.to_thread(
+            analyze_related_files,
+            debug_case.project_files,
+            debug_case.code_context.relative_path,
+            self.static_analysis_runner,
+        )
+        analyzed_files = [
+            *(
+                [static_result.code_analysis]
+                if static_result.code_analysis is not None
+                else []
+            ),
+            *related_result.analyses,
+        ]
+        (
+            related_result.dependencies,
+            related_result.findings,
+        ) = analyze_cross_file_imports(analyzed_files)
         limitations = list(
             dict.fromkeys(
                 [
                     *static_result.limitations,
+                    *related_result.limitations,
                     *(
                         static_result.code_analysis.analysis_limitations
                         if static_result.code_analysis is not None
@@ -863,8 +1339,23 @@ class AnalysisPipeline:
         debug_case = debug_case.model_copy(
             update={
                 "code_analysis": static_result.code_analysis,
-                "analysis_context": static_result.evidence,
+                "related_code_analysis": related_result.analyses,
+                "cross_file_dependencies": related_result.dependencies,
+                "analysis_context": [
+                    *static_result.evidence,
+                    *related_result.evidence,
+                    *related_result.dependencies,
+                ],
             }
+        )
+        preliminary_findings = deduplicate_findings(
+            [
+                *classify_findings(debug_case),
+                *related_result.findings,
+            ]
+        )
+        debug_case = debug_case.model_copy(
+            update={"analysis_findings": preliminary_findings}
         )
 
         retrieved_chunks: list[dict[str, Any]] = []
@@ -896,7 +1387,7 @@ class AnalysisPipeline:
                 retrieved_context=retrieved_context or None,
             )
         findings, calibration_notes = calibrate_findings(
-            generated.findings,
+            preliminary_findings,
             build_error_evidence(debug_case),
             has_document_evidence=bool(retrieved_chunks),
         )
@@ -914,8 +1405,6 @@ class AnalysisPipeline:
         )
 
 
-class AnalysisDeadlineExceeded(TimeoutError):
-    """The full analysis pipeline exceeded its internal deadline."""
 
 
 def _build_retrieval_query(debug_case: DebugCase) -> str:

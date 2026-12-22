@@ -40,3 +40,5 @@ services:
 
 volumes:
   pgdata:
+    external: true
+    name: aicodingmentor_pgdata

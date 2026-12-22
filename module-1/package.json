@@ -87,7 +87,7 @@
           "type": "number",
           "default": 120000,
           "minimum": 1000,
-          "description": "HTTP request timeout in milliseconds for analyze requests."
+          "description": "HTTP timeout in milliseconds for session/history requests. Analysis requests have no hard timeout."
         },
         "aiCodingMentor.maxCodeLines": {
           "type": "number",
@@ -104,6 +104,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically collect IDE diagnostics from the active editor when sending a debug request."
+        },
+        "aiCodingMentor.autoCollectRelatedFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable multi-file project analysis: send a bounded project path map and automatically read related imports, tests, and project manifests."
         }
       }
     }

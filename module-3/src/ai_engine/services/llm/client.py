@@ -23,7 +23,6 @@ class OllamaClient:
         self.settings = get_settings()
         self.base_url = self.settings.ollama_base_url
         self.model = self.settings.ollama_model
-        self.timeout = self.settings.ollama_timeout
 
     async def generate(
         self,
@@ -52,6 +51,7 @@ class OllamaClient:
                     if num_predict is not None
                     else self.settings.ollama_num_predict
                 ),
+                "num_ctx": self.settings.ollama_num_ctx,
             },
         }
 
@@ -59,9 +59,7 @@ class OllamaClient:
             payload["format"] = response_format
 
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout
-            ) as client:
+            async with httpx.AsyncClient(timeout=None) as client:
                 response = await client.post(
                     f"{self.base_url}/api/chat",
                     json=payload,

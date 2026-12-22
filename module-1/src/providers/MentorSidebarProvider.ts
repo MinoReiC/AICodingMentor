@@ -9,13 +9,26 @@ import { ContextCollector } from '../services/contextCollector';
 import { SuggestedCodeContentProvider } from '../services/diffProvider';
 import { sanitizeTerminalLog } from '../services/sanitizer';
 import {
+  isSafeDiagnosticCommand,
+  MAX_TERMINAL_ROUNDS,
+} from '../services/terminalCommands';
+import {
+  MAX_PROJECT_CONTEXT_FILES,
+  MAX_ANALYSIS_CONTEXT_BYTES,
+  WorkspaceContextCollector,
+  WorkspaceContextError,
+} from '../services/workspaceContextCollector';
+import {
   AnalyzeDebugRequest,
+  AnalysisValidation,
+  AnalysisFinding,
   BackendHealthStatus,
   ContextPreview,
   FileContext,
   PedagogicalLevel,
   ReferenceItem,
   SessionSummary,
+  SuggestedCodeTargetRange,
 } from '../types/contract';
 
 interface UserChatMessage {
@@ -34,9 +47,25 @@ interface AssistantChatMessage {
   level: PedagogicalLevel;
   answer: string;
   suggestedCode: string | null;
+  confidence?: number | null;
+  analysisLimitations?: string[];
+  validation?: AnalysisValidation | null;
+  findings: AnalysisFinding[];
   references: ReferenceItem[];
   fileContext?: FileContext | null;
+  targetRange?: SuggestedCodeTargetRange | null;
+  targetApplicable?: boolean;
   timestamp: string;
+}
+
+interface SuggestedCodeTarget {
+  range: SuggestedCodeTargetRange;
+  allowedFiles: string[];
+  originalText: string;
+}
+
+function normalizeRelativePath(relativePath: string): string {
+  return relativePath.replace(/\\/g, '/');
 }
 
 interface ErrorChatMessage {
@@ -54,22 +83,65 @@ interface InfoChatMessage {
   timestamp: string;
 }
 
+interface ContextRequestChatMessage {
+  id: string;
+  role: 'contextRequest';
+  answer: string;
+  requiredContext: string[];
+  powershellCommand: string;
+  status: 'pending' | 'reading' | 'allowed' | 'denied' | 'error';
+  timestamp: string;
+}
+
+interface TerminalRequestChatMessage {
+  id: string;
+  role: 'terminalRequest';
+  answer: string;
+  command: string;
+  status:
+    | 'pending'
+    | 'running'
+    | 'completed'
+    | 'denied'
+    | 'cancelled'
+    | 'unavailable'
+    | 'error';
+  timestamp: string;
+}
+
 type ChatMessage =
   | UserChatMessage
   | AssistantChatMessage
   | ErrorChatMessage
-  | InfoChatMessage;
+  | InfoChatMessage
+  | ContextRequestChatMessage
+  | TerminalRequestChatMessage;
+
+interface PendingContextRequest {
+  payload: AnalyzeDebugRequest;
+  capturedSelectionRange: vscode.Range | null;
+  contextRound: number;
+}
+
+interface PendingTerminalRequest {
+  payload: AnalyzeDebugRequest;
+  capturedSelectionRange: vscode.Range | null;
+  contextRound: number;
+}
 
 interface PendingRetryPayload {
   message: string;
   selectedLevel: PedagogicalLevel;
   rawTerminalLog: string | null;
   includeTerminal: boolean;
+  projectFileUris: vscode.Uri[];
+  workspaceFiles: string[];
 }
 
 export interface SidebarRuntimeSettings {
   includeTerminalByDefault: boolean;
   autoCollectDiagnostics: boolean;
+  autoCollectRelatedFiles: boolean;
 }
 
 type WebviewIncomingMessage =
@@ -84,8 +156,15 @@ type WebviewIncomingMessage =
     }
   | { command?: 'retryLast'; type?: 'retryLast' }
   | { command?: 'cancelRequest'; type?: 'cancelRequest' }
+  | { command?: 'allowContextRequest'; type?: 'allowContextRequest'; requestId: string }
+  | { command?: 'denyContextRequest'; type?: 'denyContextRequest'; requestId: string }
+  | { command?: 'allowTerminalRequest'; type?: 'allowTerminalRequest'; requestId: string }
+  | { command?: 'denyTerminalRequest'; type?: 'denyTerminalRequest'; requestId: string }
   | { command?: 'selectLevel'; type?: 'selectLevel'; selectedLevel: PedagogicalLevel }
   | { command?: 'setIncludeTerminal'; type?: 'setIncludeTerminal'; includeTerminal: boolean }
+  | { command?: 'selectProjectFiles'; type?: 'selectProjectFiles' }
+  | { command?: 'clearProjectFiles'; type?: 'clearProjectFiles' }
+  | { command?: 'setProjectContext'; type?: 'setProjectContext'; enabled: boolean }
   | { command?: 'newSession'; type?: 'newSession' }
   | { command?: 'checkHealth'; type?: 'checkHealth' }
   | { command?: 'copyText'; type?: 'copyText'; text: string }
@@ -121,8 +200,26 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     online: true,
   };
   private activeAbortController: AbortController | null = null;
+  private activeRequestId: string | null = null;
+  private activeTerminal: vscode.Terminal | null = null;
+  private activeTerminalRequestId: string | null = null;
+  private readonly cancelledTerminalRequests = new Set<string>();
   private lastFailedRequest: PendingRetryPayload | null = null;
   private readonly selectionRanges = new Map<string, vscode.Range>();
+  private readonly suggestionTargets = new Map<string, SuggestedCodeTarget>();
+  private readonly workspaceContextCollector = new WorkspaceContextCollector();
+  private readonly pendingContextRequests = new Map<
+    string,
+    PendingContextRequest
+  >();
+  private readonly pendingTerminalRequests = new Map<
+    string,
+    PendingTerminalRequest
+  >();
+  private selectedProjectFiles: vscode.Uri[] = [];
+  private workspaceFiles: string[] = [];
+  private workspaceMapEnabled = true;
+  private autoCollectedProjectFiles: string[] = [];
 
   private sessionsList: SessionSummary[] = [];
   private historyLoading = false;
@@ -135,8 +232,12 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     private readonly getRuntimeSettings: () => SidebarRuntimeSettings = () => ({
       includeTerminalByDefault: false,
       autoCollectDiagnostics: true,
+      autoCollectRelatedFiles: true,
     })
   ) {
+    this.workspaceMapEnabled = Boolean(
+      this.getRuntimeSettings().autoCollectRelatedFiles
+    );
     this.includeTerminal = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
     );
@@ -174,7 +275,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     this.isLoading = false;
     this.loadingPhase = '';
     this.lastFailedRequest = null;
+    this.pendingContextRequests.clear();
+    this.pendingTerminalRequests.clear();
     this.selectionRanges.clear();
+    this.suggestionTargets.clear();
     this.syncFullState();
     if (this.view) {
       void this.view.webview.postMessage({
@@ -201,8 +305,35 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   public syncConfigurationChanges(): void {
-    const { includeTerminalByDefault } = this.getRuntimeSettings();
+    const { includeTerminalByDefault, autoCollectRelatedFiles } =
+      this.getRuntimeSettings();
     this.includeTerminal = Boolean(includeTerminalByDefault);
+    const projectContextEnabled = Boolean(autoCollectRelatedFiles);
+    if (projectContextEnabled !== this.workspaceMapEnabled) {
+      this.workspaceMapEnabled = projectContextEnabled;
+      this.autoCollectedProjectFiles = [];
+      if (projectContextEnabled) {
+        void this.workspaceContextCollector
+          .collectWorkspaceMap()
+          .then((workspaceFiles) => {
+            if (this.workspaceMapEnabled) {
+              this.workspaceFiles = workspaceFiles;
+              this.syncContextSelection();
+            }
+          })
+          .catch((error: unknown) => {
+            console.error(
+              'Failed to refresh project map after settings change:',
+              error
+            );
+            void vscode.window.showWarningMessage(
+              'Không thể cập nhật sơ đồ project từ cài đặt hiện tại.'
+            );
+          });
+      } else {
+        this.workspaceFiles = [];
+      }
+    }
     this.refreshContextPreview();
     this.syncFullState();
     void this.refreshHealth();
@@ -234,6 +365,18 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     try {
       switch (action) {
         case 'ready':
+          if (this.workspaceMapEnabled) {
+            const activePath = vscode.window.activeTextEditor
+              ? vscode.workspace.asRelativePath(
+                  vscode.window.activeTextEditor.document.uri,
+                  true
+                )
+              : undefined;
+            this.workspaceFiles =
+              await this.workspaceContextCollector.collectWorkspaceMap(
+                activePath ? [activePath] : []
+              );
+          }
           this.syncFullState();
           await this.refreshHealth();
           break;
@@ -258,7 +401,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
               typeof msg.message === 'string' ? msg.message : '',
               msg.selectedLevel ?? this.selectedLevel,
               msg.terminalLog ?? null,
-              msg.includeTerminal ?? this.includeTerminal
+              msg.includeTerminal ?? this.includeTerminal,
+              this.selectedProjectFiles.slice(),
+              this.workspaceFiles.slice()
             );
           }
           break;
@@ -270,13 +415,39 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
               retryPayload.message,
               retryPayload.selectedLevel,
               retryPayload.rawTerminalLog,
-              retryPayload.includeTerminal
+              retryPayload.includeTerminal,
+              retryPayload.projectFileUris.slice(),
+              retryPayload.workspaceFiles.slice()
             );
           }
           break;
 
         case 'cancelRequest':
           this.cancelOngoingRequest();
+          break;
+
+        case 'allowContextRequest':
+          if ('requestId' in msg && typeof msg.requestId === 'string') {
+            await this.handleContextPermission(msg.requestId, true);
+          }
+          break;
+
+        case 'denyContextRequest':
+          if ('requestId' in msg && typeof msg.requestId === 'string') {
+            await this.handleContextPermission(msg.requestId, false);
+          }
+          break;
+
+        case 'allowTerminalRequest':
+          if ('requestId' in msg && typeof msg.requestId === 'string') {
+            await this.handleTerminalPermission(msg.requestId, true);
+          }
+          break;
+
+        case 'denyTerminalRequest':
+          if ('requestId' in msg && typeof msg.requestId === 'string') {
+            await this.handleTerminalPermission(msg.requestId, false);
+          }
           break;
 
         case 'selectLevel':
@@ -288,6 +459,44 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         case 'setIncludeTerminal':
           if ('includeTerminal' in msg) {
             this.includeTerminal = Boolean(msg.includeTerminal);
+          }
+          break;
+
+        case 'selectProjectFiles':
+          await this.selectProjectFiles();
+          break;
+
+        case 'clearProjectFiles':
+          this.selectedProjectFiles = [];
+          this.syncContextSelection();
+          break;
+
+        case 'setProjectContext':
+          if ('enabled' in msg) {
+            const enabled = Boolean(msg.enabled);
+            const previousEnabled = this.workspaceMapEnabled;
+            this.workspaceMapEnabled = enabled;
+            try {
+              const workspaceFiles = enabled
+                ? await this.workspaceContextCollector.collectWorkspaceMap()
+                : [];
+              await vscode.workspace
+                .getConfiguration('aiCodingMentor')
+                .update(
+                  'autoCollectRelatedFiles',
+                  enabled,
+                  vscode.ConfigurationTarget.Global
+                );
+              this.workspaceFiles = workspaceFiles;
+              if (!enabled) {
+                this.autoCollectedProjectFiles = [];
+              }
+            } catch (error) {
+              this.workspaceMapEnabled = previousEnabled;
+              this.syncFullState();
+              throw error;
+            }
+            this.syncFullState();
           }
           break;
 
@@ -339,6 +548,22 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private cancelOngoingRequest(): void {
+    if (this.activeTerminal && this.activeTerminalRequestId) {
+      this.cancelledTerminalRequests.add(this.activeTerminalRequestId);
+      this.activeTerminal.sendText('\u0003');
+    }
+
+    const requestId = this.activeRequestId;
+    this.activeRequestId = null;
+    if (requestId) {
+      void this.apiClient.cancelAnalysis(requestId).catch((error: unknown) => {
+        console.error('Failed to send analysis cancellation to Backend:', error);
+        void vscode.window.showWarningMessage(
+          'Đã dừng chờ ở giao diện nhưng chưa xác nhận được yêu cầu dừng từ Backend.'
+        );
+      });
+    }
+
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -382,7 +607,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     rawMessage: string,
     level: PedagogicalLevel,
     rawTerminalLog: string | null,
-    includeTerminal: boolean
+    includeTerminal: boolean,
+    projectFileUris: vscode.Uri[] = this.selectedProjectFiles.slice(),
+    workspaceFiles: string[] = this.workspaceFiles.slice()
   ): Promise<void> {
     if (this.isLoading) {
       return;
@@ -400,6 +627,24 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     this.isLoading = true;
     this.loadingPhase = 'Đang thu thập ngữ cảnh...';
     this.syncFullState();
+    if (this.workspaceMapEnabled) {
+      workspaceFiles =
+        await this.workspaceContextCollector.collectWorkspaceMap([
+          ...(vscode.window.activeTextEditor
+            ? [
+                vscode.workspace.asRelativePath(
+                  vscode.window.activeTextEditor.document.uri,
+                  true
+                ),
+              ]
+            : []),
+          ...projectFileUris.map((uri) =>
+            vscode.workspace.asRelativePath(uri, true)
+          ),
+        ]);
+      this.workspaceFiles = workspaceFiles;
+      this.syncContextSelection();
+    }
 
     const sanitizedTerminalLog = this.includeTerminal
       ? sanitizeTerminalLog(rawTerminalLog)
@@ -409,6 +654,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     const collected = this.contextCollector.collect({
       autoCollectDiagnostics,
     });
+    const activeDocumentUri =
+      vscode.window.activeTextEditor?.document.uri.toString();
 
     let code = '';
     let language = this.inferLanguageFromTerminalLog(sanitizedTerminalLog);
@@ -428,7 +675,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics = collected.data.diagnostics;
       fileContext = collected.data.file_context;
       capturedSelectionRange = collected.data.selectionRange;
-    } else if (!this.apiClient.isMockMode()) {
+    } else if (
+      !this.apiClient.isMockMode() &&
+      projectFileUris.length === 0 &&
+      workspaceFiles.length === 0
+    ) {
       this.isLoading = false;
       this.loadingPhase = '';
       void vscode.window.showWarningMessage(collected.message);
@@ -475,6 +726,81 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    let projectFiles: AnalyzeDebugRequest['project_files'] = [];
+    try {
+      projectFiles = await this.workspaceContextCollector.collect(
+        projectFileUris.filter(
+          (uri) =>
+            !collected.ok ||
+            uri.toString() !== activeDocumentUri
+        ),
+        { autoCollectDiagnostics }
+      );
+      this.autoCollectedProjectFiles = [];
+      if (!collected.ok) {
+        language =
+          this.workspaceContextCollector.inferLanguage(projectFiles) ??
+          language;
+      } else if (this.getRuntimeSettings().autoCollectRelatedFiles) {
+        const primaryEditor = vscode.window.activeTextEditor;
+        if (primaryEditor) {
+          const manualBytes = projectFiles.reduce(
+            (total, file) =>
+              total + Buffer.byteLength(file.content, 'utf8'),
+            0
+          );
+          const relatedFiles =
+            await this.workspaceContextCollector.findRelatedFiles(
+              primaryEditor.document.uri,
+              primaryEditor.document.getText(),
+              [
+                primaryEditor.document.uri,
+                ...projectFileUris,
+              ],
+              MAX_PROJECT_CONTEXT_FILES - projectFiles.length,
+              Math.max(
+                0,
+                MAX_ANALYSIS_CONTEXT_BYTES -
+                  Buffer.byteLength(code, 'utf8') -
+                  manualBytes
+              ),
+              { autoCollectDiagnostics }
+            );
+          projectFiles = [...projectFiles, ...relatedFiles];
+          this.autoCollectedProjectFiles = relatedFiles.map(
+            (file) => file.relative_path
+          );
+          this.syncContextSelection();
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof WorkspaceContextError)) {
+        throw error;
+      }
+
+      this.isLoading = false;
+      this.loadingPhase = '';
+      void vscode.window.showWarningMessage(error.message);
+      this.syncFullState();
+      if (this.view) {
+        void this.view.webview.postMessage({
+          type: 'restoreInput',
+          text: trimmed,
+        });
+      }
+      return;
+    }
+
+    if (this.workspaceMapEnabled) {
+      workspaceFiles =
+        await this.workspaceContextCollector.collectWorkspaceMap([
+          ...(collected.ok ? [fileContext.relative_path] : []),
+          ...projectFiles.map((file) => file.relative_path),
+        ]);
+      this.workspaceFiles = workspaceFiles;
+      this.syncContextSelection();
+    }
+
     const payload: AnalyzeDebugRequest = {
       request_id: randomUUID(),
       session_id: this.sessionId,
@@ -484,8 +810,47 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       selected_level: level,
       diagnostics,
       terminal_log: sanitizedTerminalLog,
+      terminal_round: 0,
       file_context: fileContext,
+      project_files: projectFiles,
+      context_mode:
+        workspaceFiles.length > 0
+          ? 'PROJECT'
+          : projectFiles.length > 0
+            ? 'FILES'
+            : 'FILE',
+      workspace_files: workspaceFiles,
     };
+
+    const analysisContextBytes =
+      Buffer.byteLength(code, 'utf8') +
+      projectFiles.reduce(
+        (total, file) => total + Buffer.byteLength(file.content, 'utf8'),
+        0
+      );
+    if (analysisContextBytes > MAX_ANALYSIS_CONTEXT_BYTES) {
+      this.isLoading = false;
+      this.loadingPhase = '';
+      const warningText =
+        `Code chính và file liên quan chiếm ${analysisContextBytes.toLocaleString('en-US')} bytes, vượt ngân sách ngữ cảnh ${MAX_ANALYSIS_CONTEXT_BYTES.toLocaleString('en-US')} bytes. ` +
+        'Hãy bôi đen phần code liên quan hoặc bỏ bớt file project.';
+      void vscode.window.showWarningMessage(warningText);
+      this.messages.push({
+        id: randomUUID(),
+        role: 'error',
+        text: warningText,
+        retryable: false,
+        timestamp: this.formatTime(),
+      });
+      this.syncFullState();
+      if (this.view) {
+        void this.view.webview.postMessage({
+          type: 'restoreInput',
+          text: trimmed,
+        });
+      }
+      return;
+    }
 
     const payloadBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
     if (payloadBytes > MAX_PAYLOAD_BYTES) {
@@ -493,7 +858,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       this.loadingPhase = '';
       const warningText =
         `Cảnh báo kích thước gói tin (${payloadBytes.toLocaleString('en-US')} bytes vượt giới hạn 100 KB / ${MAX_PAYLOAD_BYTES.toLocaleString('en-US')} bytes). ` +
-        `Đã dừng gửi: vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) thay vì gửi toàn bộ file.`;
+        `Đã dừng gửi: hãy bỏ bớt file ngữ cảnh hoặc chọn đoạn code nhỏ hơn.`;
       void vscode.window.showWarningMessage(warningText);
       this.messages.push({
         id: randomUUID(),
@@ -533,35 +898,17 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       selectedLevel: level,
       rawTerminalLog,
       includeTerminal: this.includeTerminal,
+      projectFileUris: projectFileUris.slice(),
+      workspaceFiles: workspaceFiles.slice(),
     };
 
     try {
-      const response = await this.apiClient.analyzeDebug(
+      await this.submitAnalysisResponse(
         payload,
+        capturedSelectionRange,
+        0,
         abortController.signal
       );
-      this.sessionId = response.session_id;
-      this.lastFailedRequest = null;
-
-      const assistantId = response.request_id || randomUUID();
-      if (capturedSelectionRange) {
-        this.selectionRanges.set(assistantId, capturedSelectionRange);
-      }
-
-      const resolvedLevel = response.level ?? level;
-      const assistantMessage: AssistantChatMessage = {
-        id: assistantId,
-        role: 'assistant',
-        level: resolvedLevel,
-        answer: response.answer,
-        suggestedCode:
-          resolvedLevel === 'SOLUTION' ? response.suggested_code : null,
-        references: Array.isArray(response.references) ? response.references : [],
-        fileContext,
-        timestamp: this.formatTime(),
-      };
-      this.messages.push(assistantMessage);
-      await this.refreshHealth();
     } catch (err) {
       if (isApiClientError(err) && err.code === 'ABORTED') {
         this.messages.push({
@@ -596,6 +943,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         await this.refreshHealth();
       }
     } finally {
+      if (this.activeRequestId === payload.request_id) {
+        this.activeRequestId = null;
+      }
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null;
       }
@@ -603,6 +953,604 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       this.loadingPhase = '';
       this.syncFullState();
     }
+  }
+
+  private async submitAnalysisResponse(
+    payload: AnalyzeDebugRequest,
+    capturedSelectionRange: vscode.Range | null,
+    contextRound: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    this.activeRequestId = payload.request_id;
+    const response = await this.apiClient
+      .analyzeDebug(payload, signal)
+      .finally(() => {
+        if (this.activeRequestId === payload.request_id) {
+          this.activeRequestId = null;
+        }
+      });
+    this.sessionId = response.session_id;
+
+    if (response.status === 'need_more_context') {
+      const workspacePaths = new Set(payload.workspace_files ?? []);
+      const includedPaths = new Set(
+        (payload.project_files ?? []).map((file) => file.relative_path)
+      );
+      const availableFiles =
+        MAX_PROJECT_CONTEXT_FILES - (payload.project_files?.length ?? 0);
+      const requestedPaths = [
+        ...new Set(
+          (response.required_context ?? []).filter(
+            (path) => workspacePaths.has(path) && !includedPaths.has(path)
+          )
+        ),
+      ].slice(0, Math.min(3, Math.max(0, availableFiles)));
+      const usedBytes =
+        Buffer.byteLength(payload.code, 'utf8') +
+        (payload.project_files ?? []).reduce(
+          (total, file) =>
+            total + Buffer.byteLength(file.content, 'utf8'),
+          0
+        );
+      const availableBytes = MAX_ANALYSIS_CONTEXT_BYTES - usedBytes;
+
+      if (
+        contextRound >= 2 ||
+        requestedPaths.length === 0 ||
+        availableBytes <= 0
+      ) {
+        this.lastFailedRequest = null;
+        this.messages.push({
+          id: randomUUID(),
+          role: 'assistant',
+          level: response.level,
+          answer:
+            `${response.answer}\n\n` +
+            (requestedPaths.length === 0
+              ? 'Không có đường dẫn file bổ sung hợp lệ để đọc. Nếu traceback đang hiện ở Terminal, hãy dán vào ô “Dán lỗi Terminal / Traceback” rồi gửi lại; chỉ bật Phân tích nhiều file/project nếu lỗi liên quan file phụ thuộc khác.'
+              : contextRound >= 2
+                ? 'Đã hết lượt xin thêm ngữ cảnh. Hãy gửi trực tiếp nội dung file còn thiếu.'
+                : 'Ngữ cảnh vượt ngân sách request. Hãy bỏ bớt file hoặc chọn đoạn code nhỏ hơn.'),
+          suggestedCode: null,
+          findings: response.findings ?? [],
+          references: response.references ?? [],
+          fileContext: payload.file_context,
+          timestamp: this.formatTime(),
+        });
+        await this.refreshHealth();
+        return;
+      }
+
+      const powershellCommands =
+        await this.workspaceContextCollector.buildPowerShellReadCommands(
+          requestedPaths
+        );
+      const requestId = response.request_id || randomUUID();
+      this.lastFailedRequest = null;
+      this.pendingContextRequests.set(requestId, {
+        payload,
+        capturedSelectionRange,
+        contextRound,
+      });
+      this.messages.push({
+        id: requestId,
+        role: 'contextRequest',
+        answer: response.answer,
+        requiredContext: requestedPaths,
+        powershellCommand: powershellCommands.join('\n'),
+        status: 'pending',
+        timestamp: this.formatTime(),
+      });
+      await this.refreshHealth();
+      return;
+    }
+
+    if (response.status === 'need_terminal') {
+      if (
+        payload.terminal_round >= MAX_TERMINAL_ROUNDS ||
+        !response.terminal_command ||
+        !isSafeDiagnosticCommand(response.terminal_command)
+      ) {
+        throw new Error(
+          'AI Engine trả về yêu cầu terminal không an toàn hoặc vượt số lượt cho phép.'
+        );
+      }
+
+      const requestId = response.request_id || randomUUID();
+      this.lastFailedRequest = null;
+      this.pendingTerminalRequests.set(requestId, {
+        payload,
+        capturedSelectionRange,
+        contextRound,
+      });
+      this.messages.push({
+        id: requestId,
+        role: 'terminalRequest',
+        answer: response.answer,
+        command: response.terminal_command,
+        status: 'pending',
+        timestamp: this.formatTime(),
+      });
+      await this.refreshHealth();
+      return;
+    }
+
+    this.lastFailedRequest = null;
+    const assistantId = response.request_id || randomUUID();
+    if (capturedSelectionRange) {
+      this.selectionRanges.set(assistantId, capturedSelectionRange);
+    }
+
+    const resolvedLevel = response.level ?? payload.selected_level;
+    const suggestedCode =
+      resolvedLevel === 'SOLUTION' ? response.suggested_code : null;
+    const targetableFiles = [
+      payload.file_context.relative_path,
+      ...(payload.project_files ?? []).map((file) => file.relative_path),
+    ].map(normalizeRelativePath);
+    const targetRange = suggestedCode
+      ? this.resolveSuggestedCodeTargetRange(
+          response.target_range ?? null,
+          payload.file_context,
+          targetableFiles
+        )
+      : null;
+    if (
+      response.target_range_invalid ||
+      (suggestedCode && response.target_range && !targetRange)
+    ) {
+      void vscode.window.showWarningMessage(
+        'AI trả về vị trí sửa không hợp lệ hoặc không nằm trong các file đã gửi. Code Preview sẽ không được áp dụng; hãy gửi lại yêu cầu.'
+      );
+    }
+    const targetOriginalText = targetRange
+      ? this.captureTargetOriginalText(payload, targetRange)
+      : null;
+    const targetApplicable = Boolean(
+      targetRange && targetOriginalText !== null
+    );
+    if (targetRange && targetOriginalText !== null) {
+      this.suggestionTargets.set(assistantId, {
+        range: targetRange,
+        allowedFiles: targetableFiles,
+        originalText: targetOriginalText,
+      });
+    }
+    this.messages.push({
+      id: assistantId,
+      role: 'assistant',
+      level: resolvedLevel,
+      answer: response.answer,
+      suggestedCode,
+      confidence: response.confidence,
+      analysisLimitations: response.analysis_limitations ?? [],
+      validation: response.validation,
+      findings: response.findings ?? [],
+      references: Array.isArray(response.references) ? response.references : [],
+      fileContext: payload.file_context,
+      targetRange,
+      targetApplicable,
+      timestamp: this.formatTime(),
+    });
+    await this.refreshHealth();
+  }
+
+  private async handleContextPermission(
+    requestId: string,
+    allowed: boolean
+  ): Promise<void> {
+    const pending = this.pendingContextRequests.get(requestId);
+    const requestMessage = this.messages.find(
+      (message): message is ContextRequestChatMessage =>
+        message.role === 'contextRequest' && message.id === requestId
+    );
+    if (!pending || !requestMessage || this.isLoading) {
+      return;
+    }
+
+    this.pendingContextRequests.delete(requestId);
+    if (!allowed) {
+      requestMessage.status = 'denied';
+      this.messages.push({
+        id: randomUUID(),
+        role: 'assistant',
+        level: pending.payload.selected_level,
+        answer:
+          `${requestMessage.answer}\n\n` +
+          'Bạn đã từ chối đọc thêm file; không có nội dung file nào trong yêu cầu này được đọc.',
+        suggestedCode: null,
+        findings: [],
+        references: [],
+        fileContext: pending.payload.file_context,
+        timestamp: this.formatTime(),
+      });
+      this.syncFullState();
+      return;
+    }
+
+    this.isLoading = true;
+    this.loadingPhase = 'Đang đọc các file bạn đã cho phép...';
+    requestMessage.status = 'reading';
+    this.syncFullState();
+
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+    try {
+      const existingFiles = pending.payload.project_files ?? [];
+      const usedBytes =
+        Buffer.byteLength(pending.payload.code, 'utf8') +
+        existingFiles.reduce(
+          (total, file) =>
+            total + Buffer.byteLength(file.content, 'utf8'),
+          0
+        );
+      const requestedFiles =
+        await this.workspaceContextCollector.collectRequestedFiles(
+          requestMessage.requiredContext,
+          existingFiles.map((file) => file.relative_path),
+          MAX_PROJECT_CONTEXT_FILES - existingFiles.length,
+          Math.max(0, MAX_ANALYSIS_CONTEXT_BYTES - usedBytes),
+          { autoCollectDiagnostics: this.getRuntimeSettings().autoCollectDiagnostics }
+        );
+      if (requestedFiles.length === 0) {
+        throw new WorkspaceContextError(
+          'Không còn file mới nào để đọc trong yêu cầu này.'
+        );
+      }
+
+      requestMessage.status = 'allowed';
+      this.autoCollectedProjectFiles = [
+        ...new Set([
+          ...this.autoCollectedProjectFiles,
+          ...requestedFiles.map((file) => file.relative_path),
+        ]),
+      ];
+      const followupPayload: AnalyzeDebugRequest = {
+        ...pending.payload,
+        request_id: randomUUID(),
+        session_id: this.sessionId,
+        project_files: [...existingFiles, ...requestedFiles],
+        context_mode: 'PROJECT',
+      };
+      this.syncContextSelection();
+      await this.submitAnalysisResponse(
+        followupPayload,
+        pending.capturedSelectionRange,
+        pending.contextRound + 1,
+        abortController.signal
+      );
+    } catch (error) {
+      if (abortController.signal.aborted) {
+        requestMessage.status = 'denied';
+        this.messages.push({
+          id: randomUUID(),
+          role: 'info',
+          text: 'Đã dừng yêu cầu đọc thêm ngữ cảnh.',
+          timestamp: this.formatTime(),
+        });
+        this.syncFullState();
+        return;
+      }
+      requestMessage.status = 'error';
+      this.messages.push({
+        id: randomUUID(),
+        role: 'error',
+        text:
+          error instanceof Error
+            ? error.message
+            : 'Không thể đọc các file đã được cho phép.',
+        retryable: false,
+        timestamp: this.formatTime(),
+      });
+      await this.refreshHealth();
+    } finally {
+      if (this.activeRequestId === pending.payload.request_id) {
+        this.activeRequestId = null;
+      }
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
+      this.isLoading = false;
+      this.loadingPhase = '';
+      this.syncFullState();
+    }
+  }
+
+  private async handleTerminalPermission(
+    requestId: string,
+    allowed: boolean
+  ): Promise<void> {
+    const pending = this.pendingTerminalRequests.get(requestId);
+    const requestMessage = this.messages.find(
+      (message): message is TerminalRequestChatMessage =>
+        message.role === 'terminalRequest' && message.id === requestId
+    );
+    if (!pending || !requestMessage || this.isLoading) {
+      return;
+    }
+
+    if (!allowed) {
+      this.pendingTerminalRequests.delete(requestId);
+      requestMessage.status = 'denied';
+      this.messages.push({
+        id: randomUUID(),
+        role: 'assistant',
+        level: pending.payload.selected_level,
+        answer: 'Bạn đã từ chối chạy lệnh; terminal chưa được thực thi.',
+        suggestedCode: null,
+        findings: [],
+        references: [],
+        fileContext: pending.payload.file_context,
+        timestamp: this.formatTime(),
+      });
+      this.syncFullState();
+      return;
+    }
+
+    if (
+      !isSafeDiagnosticCommand(requestMessage.command) ||
+      pending.payload.terminal_round >= MAX_TERMINAL_ROUNDS
+    ) {
+      throw new Error('Lệnh terminal không vượt qua kiểm tra an toàn.');
+    }
+
+    this.isLoading = true;
+    this.loadingPhase = 'Đang chờ terminal hoàn tất...';
+    requestMessage.status = 'running';
+    this.syncFullState();
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+
+    try {
+      const activeUri = vscode.window.activeTextEditor?.document.uri;
+      const workspaceFolder = activeUri
+        ? vscode.workspace.getWorkspaceFolder(activeUri)
+        : vscode.workspace.workspaceFolders?.[0];
+      if (!workspaceFolder) {
+        requestMessage.status = 'unavailable';
+        void vscode.window.showWarningMessage(
+          'Không tìm thấy workspace folder để chạy lệnh an toàn. Hãy mở project trong VS Code rồi thử lại.'
+        );
+        return;
+      }
+      const terminal = vscode.window.createTerminal({
+        name: 'AI Coding Mentor Diagnostics',
+        ...(workspaceFolder ? { cwd: workspaceFolder.uri } : {}),
+      });
+      this.activeTerminal = terminal;
+      this.activeTerminalRequestId = requestId;
+      terminal.show(true);
+
+      const shellIntegration = await this.waitForShellIntegration(terminal);
+      if (this.cancelledTerminalRequests.delete(requestId)) {
+        this.pendingTerminalRequests.delete(requestId);
+        requestMessage.status = 'cancelled';
+        this.messages.push({
+          id: randomUUID(),
+          role: 'info',
+          text: 'Đã dừng yêu cầu terminal; không có lệnh nào được thực thi.',
+          timestamp: this.formatTime(),
+        });
+        return;
+      }
+      if (!shellIntegration) {
+        requestMessage.status = 'unavailable';
+        void vscode.window.showWarningMessage(
+          'VS Code chưa bật Shell Integration. Không có lệnh nào được chạy; hãy sao chép lệnh, chạy thủ công rồi gửi output trong Terminal Log.'
+        );
+        return;
+      }
+
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let endSubscription: vscode.Disposable | undefined;
+      let execution: vscode.TerminalShellExecution;
+      const executionEnded = new Promise<{
+        completed: true;
+        exitCode: number | undefined;
+      }>((resolve) => {
+        endSubscription = vscode.window.onDidEndTerminalShellExecution(
+          (event) => {
+            if (!execution || event.execution !== execution) {
+              return;
+            }
+            if (timeoutHandle) {
+              clearTimeout(timeoutHandle);
+            }
+            endSubscription?.dispose();
+            resolve({ completed: true, exitCode: event.exitCode });
+          }
+        );
+      });
+      execution = shellIntegration.executeCommand(requestMessage.command);
+      let output = '';
+      const outputReader = (async () => {
+        for await (const chunk of execution.read()) {
+          output = (output + chunk).slice(-10000);
+        }
+      })();
+      const completion = await Promise.race([
+        executionEnded,
+        new Promise<{ completed: false }>((resolve) => {
+          timeoutHandle = setTimeout(
+            () => resolve({ completed: false }),
+            120000
+          );
+        }),
+      ]);
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      endSubscription?.dispose();
+      if (!completion.completed) {
+        terminal.sendText('\u0003');
+        await Promise.race([
+          outputReader,
+          new Promise<void>((resolve) => setTimeout(resolve, 5000)),
+        ]);
+        requestMessage.status = 'error';
+        throw new Error(
+          'Terminal diagnostic timed out after 120 seconds and was interrupted.'
+        );
+      }
+      await outputReader;
+
+      if (this.cancelledTerminalRequests.delete(requestId)) {
+        this.pendingTerminalRequests.delete(requestId);
+        requestMessage.status = 'cancelled';
+        this.messages.push({
+          id: randomUUID(),
+          role: 'info',
+          text: 'Đã dừng lệnh terminal theo yêu cầu.',
+          timestamp: this.formatTime(),
+        });
+        return;
+      }
+
+      const terminalLog = sanitizeTerminalLog(
+        [
+          pending.payload.terminal_log,
+          `${output}\nExit code: ${completion.exitCode ?? 'unknown'}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      );
+      const followupPayload: AnalyzeDebugRequest = {
+        ...pending.payload,
+        request_id: randomUUID(),
+        terminal_log:
+          terminalLog ??
+          `Diagnostic command completed with exit code ${completion.exitCode ?? 'unknown'} and no output.`,
+        terminal_round: pending.payload.terminal_round + 1,
+      };
+      this.pendingTerminalRequests.delete(requestId);
+      requestMessage.status = 'completed';
+
+      await this.submitAnalysisResponse(
+        followupPayload,
+        pending.capturedSelectionRange,
+        pending.contextRound,
+        abortController.signal
+      );
+    } catch (error) {
+      if (abortController.signal.aborted) {
+        this.pendingTerminalRequests.delete(requestId);
+        requestMessage.status = 'cancelled';
+        this.messages.push({
+          id: randomUUID(),
+          role: 'info',
+          text: 'Đã dừng phân tích terminal theo yêu cầu.',
+          timestamp: this.formatTime(),
+        });
+        return;
+      }
+      requestMessage.status = 'error';
+      throw error;
+    } finally {
+      this.isLoading = false;
+      this.loadingPhase = '';
+      if (this.activeAbortController === abortController) {
+        this.activeAbortController = null;
+      }
+      this.activeTerminal = null;
+      this.activeTerminalRequestId = null;
+      this.cancelledTerminalRequests.delete(requestId);
+      this.syncFullState();
+    }
+  }
+
+  private async waitForShellIntegration(
+    terminal: vscode.Terminal,
+    timeoutMs = 10000
+  ): Promise<vscode.TerminalShellIntegration | undefined> {
+    if (terminal.shellIntegration) {
+      return terminal.shellIntegration;
+    }
+    if (
+      typeof vscode.window.onDidChangeTerminalShellIntegration !== 'function'
+      || typeof vscode.window.onDidEndTerminalShellExecution !== 'function'
+    ) {
+      return undefined;
+    }
+
+    return new Promise((resolve) => {
+      let subscription: vscode.Disposable | undefined;
+      const timeoutHandle = setTimeout(() => {
+        subscription?.dispose();
+        resolve(undefined);
+      }, timeoutMs);
+      subscription = vscode.window.onDidChangeTerminalShellIntegration(
+        (event) => {
+          if (event.terminal !== terminal) {
+            return;
+          }
+          clearTimeout(timeoutHandle);
+          subscription?.dispose();
+          resolve(event.shellIntegration);
+        }
+      );
+    });
+  }
+
+  private async selectProjectFiles(): Promise<void> {
+    const activeEditor = vscode.window.activeTextEditor;
+    const activePath = activeEditor
+      ? vscode.workspace.asRelativePath(activeEditor.document.uri, true)
+      : undefined;
+    const candidates =
+      await this.workspaceContextCollector.listCandidates(activePath);
+
+    if (candidates.length === 0) {
+      void vscode.window.showInformationMessage(
+        'Không tìm thấy file code hoặc tài liệu phù hợp trong workspace đang mở.'
+      );
+      return;
+    }
+
+    const selectedPaths = new Set(
+      this.selectedProjectFiles.map((uri) =>
+        vscode.workspace.asRelativePath(uri, true)
+      )
+    );
+    const pickerItems = candidates.map((candidate) => ({
+      ...candidate,
+      picked: selectedPaths.has(candidate.label),
+    }));
+    const picked = await vscode.window.showQuickPick(pickerItems, {
+      canPickMany: true,
+      title: 'Chọn file liên quan để gửi làm ngữ cảnh',
+      placeHolder:
+        `Chọn tối đa ${MAX_PROJECT_CONTEXT_FILES} file. Chỉ các file được chọn mới được đọc và gửi.`,
+      ignoreFocusOut: true,
+      matchOnDescription: true,
+      matchOnDetail: true,
+    });
+
+    if (picked === undefined) {
+      return;
+    }
+    if (picked.length > MAX_PROJECT_CONTEXT_FILES) {
+      void vscode.window.showWarningMessage(
+        `Bạn đã chọn ${picked.length} file. Giới hạn là ${MAX_PROJECT_CONTEXT_FILES}; chưa thay đổi danh sách hiện tại.`
+      );
+      return;
+    }
+
+    this.selectedProjectFiles = picked.map((item) => item.uri);
+    this.syncContextSelection();
+  }
+
+  private syncContextSelection(): void {
+    if (!this.view) {
+      return;
+    }
+    void this.view.webview.postMessage({
+      type: 'contextSelectionUpdate',
+      files: this.selectedProjectFiles.map((uri) =>
+        vscode.workspace.asRelativePath(uri, true)
+      ),
+      relatedFiles: this.autoCollectedProjectFiles,
+      workspaceFiles: this.workspaceFiles,
+    });
   }
 
   private async handleApplySuggestedCode(
@@ -616,9 +1564,35 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             m.role === 'assistant' && m.id === messageId
         )
       : undefined;
-    const fileContext = payloadFileContext ?? matchedMsg?.fileContext ?? null;
+    const storedTarget = messageId
+      ? this.suggestionTargets.get(messageId)
+      : undefined;
+    const fileContext = matchedMsg?.fileContext ?? payloadFileContext ?? null;
+
+    const targetRange =
+      storedTarget?.range ??
+      (!matchedMsg && fileContext
+        ? {
+            relative_path: fileContext.relative_path,
+            start_line: fileContext.start_line,
+            end_line: fileContext.end_line,
+          }
+        : null);
+
+    if (matchedMsg && (!targetRange || !storedTarget)) {
+      void vscode.window.showWarningMessage(
+        'Chưa xác định được file và dòng cần sửa. Hãy gửi lại yêu cầu để tạo Code Preview có vị trí đích.'
+      );
+      return;
+    }
 
     if (!fileContext || fileContext.relative_path === '(chưa mở file)') {
+      if (targetRange) {
+        void vscode.window.showWarningMessage(
+          'Không thể xác định file đích trong workspace.'
+        );
+        return;
+      }
       const uri = this.diffProvider.registerSuggestedContent(
         messageId || randomUUID(),
         'suggested-fix.txt',
@@ -628,16 +1602,34 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    const openDoc = this.findOpenDocument(fileContext.relative_path);
+    const effectiveTargetRange = targetRange ?? {
+      relative_path: fileContext.relative_path,
+      start_line: fileContext.start_line,
+      end_line: fileContext.end_line,
+    };
+    const targetableFiles =
+      storedTarget?.allowedFiles ?? [fileContext.relative_path];
+    if (!targetableFiles.includes(effectiveTargetRange.relative_path)) {
+      void vscode.window.showWarningMessage(
+        `Tệp đích "${effectiveTargetRange.relative_path}" không nằm trong các file đã gửi làm ngữ cảnh.`
+      );
+      return;
+    }
+
+    let openDoc = this.findOpenDocument(effectiveTargetRange.relative_path);
     const savedRange = messageId ? this.selectionRanges.get(messageId) : undefined;
 
     const canDirectApply =
       Boolean(openDoc) &&
+      normalizeRelativePath(effectiveTargetRange.relative_path) ===
+        normalizeRelativePath(fileContext.relative_path) &&
+      effectiveTargetRange.start_line === fileContext.start_line &&
+      effectiveTargetRange.end_line === fileContext.end_line &&
       openDoc!.version === fileContext.document_version &&
       fileContext.scope_mode === 'SELECTION' &&
-      fileContext.start_line >= 1 &&
-      fileContext.end_line >= fileContext.start_line &&
-      fileContext.end_line <= openDoc!.lineCount;
+      effectiveTargetRange.start_line >= 1 &&
+      effectiveTargetRange.end_line >= effectiveTargetRange.start_line &&
+      effectiveTargetRange.end_line <= openDoc!.lineCount;
 
     if (canDirectApply && openDoc) {
       const targetRange =
@@ -662,44 +1654,175 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    // Otherwise open Diff View (vscode.diff) safely without overwriting
     const originalUri =
-      openDoc?.uri ?? (await this.resolveWorkspaceUri(fileContext.relative_path));
-    const suggestedUri = this.diffProvider.registerSuggestedContent(
-      messageId || randomUUID(),
-      fileContext.relative_path,
-      suggestedCode
-    );
+      openDoc?.uri ??
+      (await this.resolveWorkspaceUri(effectiveTargetRange.relative_path));
+    const targetOriginalText = storedTarget?.originalText;
+    if (matchedMsg && targetOriginalText !== null && targetOriginalText !== undefined) {
+      if (!originalUri) {
+        void vscode.window.showWarningMessage(
+          `Không tìm thấy file đích "${effectiveTargetRange.relative_path}" trong workspace.`
+        );
+        return;
+      }
+      if (!openDoc) {
+        openDoc = await vscode.workspace.openTextDocument(originalUri);
+      }
 
-    if (originalUri) {
-      const reasonNote = !openDoc
-        ? 'Tệp gốc hiện không mở trong Editor'
-        : openDoc.version !== fileContext.document_version
-          ? 'Tệp gốc đã được chỉnh sửa sau khi gửi câu hỏi'
-          : 'Phạm vi là toàn tệp (ACTIVE_FILE)';
+      const currentLines = openDoc.getText().split(/\r\n|\n|\r/);
+      if (
+        effectiveTargetRange.start_line < 1 ||
+        effectiveTargetRange.end_line < effectiveTargetRange.start_line ||
+        effectiveTargetRange.end_line > currentLines.length
+      ) {
+        void vscode.window.showWarningMessage(
+          `Vị trí ${effectiveTargetRange.relative_path}:${effectiveTargetRange.start_line}-${effectiveTargetRange.end_line} không còn hợp lệ. Hãy chạy lại phân tích.`
+        );
+        return;
+      }
+      const currentTargetText = currentLines
+        .slice(
+          effectiveTargetRange.start_line - 1,
+          effectiveTargetRange.end_line
+        )
+        .join('\n');
+      if (currentTargetText !== targetOriginalText) {
+        void vscode.window.showWarningMessage(
+          `Đoạn đích trong ${effectiveTargetRange.relative_path} đã thay đổi sau khi phân tích. Hãy chạy lại phân tích trước khi áp dụng.`
+        );
+        return;
+      }
 
+      const lineEnding = openDoc.getText().includes('\r\n') ? '\r\n' : '\n';
+      currentLines.splice(
+        effectiveTargetRange.start_line - 1,
+        effectiveTargetRange.end_line - effectiveTargetRange.start_line + 1,
+        ...suggestedCode.split(/\r\n|\n|\r/)
+      );
+      const suggestedUri = this.diffProvider.registerSuggestedContent(
+        messageId || randomUUID(),
+        effectiveTargetRange.relative_path,
+        currentLines.join(lineEnding)
+      );
       await vscode.commands.executeCommand(
         'vscode.diff',
         originalUri,
         suggestedUri,
-        `So sánh sửa lỗi: ${fileContext.relative_path}`
+        `So sánh sửa lỗi: ${effectiveTargetRange.relative_path} (dòng ${effectiveTargetRange.start_line}-${effectiveTargetRange.end_line})`
       );
       void vscode.window.showInformationMessage(
-        `${reasonNote}. Đã mở Diff View để bạn đối chiếu và áp dụng thủ công.`
+        `Đã mở Diff cho ${effectiveTargetRange.relative_path}, dòng ${effectiveTargetRange.start_line}-${effectiveTargetRange.end_line}. Đối chiếu và áp dụng thủ công.`
+      );
+      return;
+    }
+
+    if (matchedMsg) {
+      void vscode.window.showWarningMessage(
+        `Không có bản gốc của ${effectiveTargetRange.relative_path} trong ngữ cảnh đã phân tích. Hãy gửi lại yêu cầu để tránh áp dụng sai vị trí.`
+      );
+      return;
+    }
+
+    // Legacy responses have no source snapshot, so show the suggestion without applying it.
+    const suggestedUri = this.diffProvider.registerSuggestedContent(
+      messageId || randomUUID(),
+      effectiveTargetRange.relative_path,
+      suggestedCode
+    );
+
+    if (originalUri) {
+      await vscode.commands.executeCommand(
+        'vscode.diff',
+        originalUri,
+        suggestedUri,
+        `So sánh sửa lỗi: ${effectiveTargetRange.relative_path}`
+      );
+      void vscode.window.showInformationMessage(
+        `Đã mở Diff cho ${effectiveTargetRange.relative_path}. Đối chiếu và áp dụng thủ công.`
       );
     } else {
       await vscode.window.showTextDocument(suggestedUri, { preview: false });
       void vscode.window.showWarningMessage(
-        `Không tìm thấy tệp gốc "${fileContext.relative_path}" trong workspace. Đã mở mã đề xuất ở tab riêng.`
+        `Không tìm thấy tệp gốc "${effectiveTargetRange.relative_path}" trong workspace. Đã mở mã đề xuất ở tab riêng.`
       );
     }
   }
 
+  private resolveSuggestedCodeTargetRange(
+    responseTarget: SuggestedCodeTargetRange | null,
+    fileContext: FileContext,
+    targetableFiles: string[]
+  ): SuggestedCodeTargetRange | null {
+    const target =
+      responseTarget ??
+      (fileContext.relative_path !== '(chưa mở file)'
+        ? {
+            relative_path: fileContext.relative_path,
+            start_line: fileContext.start_line,
+            end_line: fileContext.end_line,
+          }
+        : null);
+    if (
+      !target ||
+      !targetableFiles.includes(normalizeRelativePath(target.relative_path)) ||
+      !Number.isInteger(target.start_line) ||
+      !Number.isInteger(target.end_line) ||
+      target.start_line < 1 ||
+      target.end_line < target.start_line
+    ) {
+      return null;
+    }
+    return {
+      ...target,
+      relative_path: normalizeRelativePath(target.relative_path),
+    };
+  }
+
+  private captureTargetOriginalText(
+    payload: AnalyzeDebugRequest,
+    target: SuggestedCodeTargetRange
+  ): string | null {
+    let lines: string[];
+    let sourceStartLine: number;
+    if (
+      normalizeRelativePath(target.relative_path) ===
+      normalizeRelativePath(payload.file_context.relative_path)
+    ) {
+      lines = payload.code.split(/\r\n|\n|\r/);
+      sourceStartLine = payload.file_context.start_line;
+    } else {
+      const projectFile = payload.project_files?.find(
+        (file) =>
+          normalizeRelativePath(file.relative_path) ===
+          normalizeRelativePath(target.relative_path)
+      );
+      if (!projectFile) {
+        return null;
+      }
+      lines = projectFile.content.split(/\r\n|\n|\r/);
+      sourceStartLine = 1;
+    }
+
+    const startIndex = target.start_line - sourceStartLine;
+    const endIndex = target.end_line - sourceStartLine;
+    if (
+      startIndex < 0 ||
+      endIndex < startIndex ||
+      endIndex >= lines.length
+    ) {
+      return null;
+    }
+    return lines.slice(startIndex, endIndex + 1).join('\n');
+  }
+
   private findOpenDocument(relativePath: string): vscode.TextDocument | undefined {
+    const targetPath = normalizeRelativePath(relativePath);
     const visibleMatch = vscode.window.visibleTextEditors?.find(
       (editor) =>
         !editor.document.isClosed &&
-        vscode.workspace.asRelativePath(editor.document.uri) === relativePath
+        normalizeRelativePath(
+          vscode.workspace.asRelativePath(editor.document.uri)
+        ) === targetPath
     );
     if (visibleMatch) {
       return visibleMatch.document;
@@ -711,7 +1834,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         const input = tab.input as { uri?: vscode.Uri } | undefined;
         if (
           input?.uri &&
-          vscode.workspace.asRelativePath(input.uri) === relativePath
+          normalizeRelativePath(
+            vscode.workspace.asRelativePath(input.uri)
+          ) === targetPath
         ) {
           const doc = vscode.workspace.textDocuments.find(
             (d) => !d.isClosed && d.uri.toString() === input.uri!.toString()
@@ -732,7 +1857,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     if (!vscode.workspace.findFiles) {
       return undefined;
     }
-    const matches = await vscode.workspace.findFiles(relativePath, undefined, 1);
+    const matches = await vscode.workspace.findFiles(
+      normalizeRelativePath(relativePath),
+      undefined,
+      1
+    );
     return matches[0];
   }
 
@@ -769,6 +1898,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       this.sessionId = detail.session_id;
       this.lastFailedRequest = null;
       this.selectionRanges.clear();
+      this.suggestionTargets.clear();
       this.isLoading = false;
       this.loadingPhase = '';
 
@@ -799,6 +1929,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           answer: m.content,
           suggestedCode:
             level === 'SOLUTION' ? (m.suggested_code ?? null) : null,
+          findings: [],
           references: Array.isArray(m.references) ? m.references : [],
           fileContext: m.file_context ?? null,
           timestamp,
@@ -882,6 +2013,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         loadingPhase: this.loadingPhase,
         selectedLevel: this.selectedLevel,
         includeTerminal: this.includeTerminal,
+        selectedProjectFiles: this.selectedProjectFiles.map((uri) =>
+          vscode.workspace.asRelativePath(uri, true)
+        ),
+        relatedProjectFiles: this.autoCollectedProjectFiles,
+        workspaceFiles: this.workspaceFiles,
+        projectContextEnabled:
+          this.workspaceMapEnabled &&
+          this.getRuntimeSettings().autoCollectRelatedFiles,
+        workspaceMapEnabled: this.workspaceMapEnabled,
         health: this.healthStatus,
         context: this.contextCollector.getPreview({ autoCollectDiagnostics }),
       },
@@ -970,6 +2110,16 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       gap: 6px;
       min-width: 0;
       flex: 1;
+    }
+
+    .project-map-toggle {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 10px 6px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 10.5px;
+      flex-shrink: 0;
     }
 
     .header-actions {
@@ -1115,6 +2265,24 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     .context-empty {
       color: var(--vscode-descriptionForeground);
       font-style: italic;
+    }
+
+    .project-context-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .project-context-summary {
+      color: var(--vscode-descriptionForeground);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
     }
 
     /* History Panel */
@@ -1269,6 +2437,50 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       border-style: dashed;
       color: var(--vscode-descriptionForeground);
       font-size: 12px;
+    }
+
+    .msg.context-request {
+      background-color: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.1));
+      border-color: var(--vscode-focusBorder, #007fd4);
+    }
+
+    .context-request-files {
+      margin: 0;
+      padding-left: 20px;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      word-break: break-all;
+    }
+
+    .context-request-command {
+      margin: 0;
+      padding: 7px;
+      overflow-x: auto;
+      border-radius: 4px;
+      background-color: var(--vscode-textCodeBlock-background);
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .context-allow-btn,
+    .context-deny-btn {
+      border: 0;
+      border-radius: 4px;
+      padding: 4px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .context-allow-btn {
+      background-color: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+    }
+
+    .context-deny-btn {
+      background-color: var(--vscode-button-secondaryBackground);
+      color: var(--vscode-button-secondaryForeground);
     }
 
     .msg-header {
@@ -1426,6 +2638,13 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       gap: 4px;
     }
 
+    .suggested-target {
+      padding: 5px 8px;
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      border-bottom: 1px solid var(--vscode-panel-border);
+    }
+
     .suggested-fix pre {
       margin: 0;
       padding: 8px;
@@ -1478,6 +2697,19 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       flex-wrap: wrap;
     }
 
+    .finding-item {
+      padding: 6px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+      background-color: var(--vscode-editor-background);
+    }
+
+    .finding-meta, .finding-evidence {
+      margin-top: 3px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 10.5px;
+    }
+
     /* Loading indicator */
     .loading-indicator {
       display: flex;
@@ -1497,6 +2729,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       align-items: center;
       gap: 8px;
       min-width: 0;
+    }
+
+    .analysis-elapsed {
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
 
     .spinner {
@@ -1711,6 +2948,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     </header>
 
     <section id="contextBar" class="context-bar" aria-live="polite"></section>
+    <section class="project-context-bar" aria-label="Ngữ cảnh project">
+      <button id="selectProjectFilesBtn" type="button" class="btn-secondary" title="Chọn file liên quan trong workspace">
+        Thêm file project
+      </button>
+      <span id="projectContextSummary" class="project-context-summary">Chưa chọn file bổ sung</span>
+      <button id="clearProjectFilesBtn" type="button" class="btn-secondary" title="Bỏ các file ngữ cảnh đã chọn" hidden>
+        Xóa
+      </button>
+    </section>
+    <label class="project-map-toggle" for="projectContextEnabledCheckbox">
+      <input id="projectContextEnabledCheckbox" type="checkbox" checked />
+      <span title="Gửi sơ đồ project chỉ gồm đường dẫn và tự động tìm file import, test, cấu hình liên quan trong giới hạn an toàn.">
+        Phân tích nhiều file/project (sơ đồ đường dẫn + tự động đọc file liên quan)
+      </span>
+    </label>
 
     <section id="historyPanel" class="history-panel" hidden>
       <div class="history-header">
@@ -1776,6 +3028,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       const historyBtn = document.getElementById('historyBtn');
       const newSessionBtn = document.getElementById('newSessionBtn');
       const contextBar = document.getElementById('contextBar');
+      const selectProjectFilesBtn = document.getElementById('selectProjectFilesBtn');
+      const clearProjectFilesBtn = document.getElementById('clearProjectFilesBtn');
+      const projectContextSummary = document.getElementById('projectContextSummary');
+      const projectContextEnabledCheckbox = document.getElementById('projectContextEnabledCheckbox');
       const historyPanel = document.getElementById('historyPanel');
       const historyContent = document.getElementById('historyContent');
       const historyRefreshBtn = document.getElementById('historyRefreshBtn');
@@ -1809,11 +3065,18 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         loadingPhase: '',
         selectedLevel: 'BASIC_HINT',
         includeTerminal: false,
+        selectedProjectFiles: [],
+        relatedProjectFiles: [],
+        workspaceFiles: [],
+        workspaceMapEnabled: true,
+        projectContextEnabled: true,
         health: { mode: 'mock', status: 'mock', online: true },
         context: null
       };
 
       let historyOpen = false;
+      let analysisStartedAt = 0;
+      let analysisElapsedTimer = null;
       let historyState = {
         sessions: [],
         loading: false,
@@ -2006,6 +3269,31 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           '</div>';
       }
 
+      function renderProjectFiles() {
+        const files = Array.isArray(state.selectedProjectFiles)
+          ? state.selectedProjectFiles
+          : [];
+        const relatedFiles = Array.isArray(state.relatedProjectFiles)
+          ? state.relatedProjectFiles
+          : [];
+        const allFiles = files.concat(relatedFiles);
+        clearProjectFilesBtn.hidden = files.length === 0;
+        projectContextSummary.textContent =
+          allFiles.length === 0
+            ? (state.projectContextEnabled
+                ? 'Sơ đồ project: ' + state.workspaceFiles.length + ' đường dẫn'
+                : 'Chưa chọn file bổ sung')
+            : allFiles.length + ' file sẽ gửi: ' + allFiles.join(', ') +
+              (state.projectContextEnabled
+                ? ' · sơ đồ: ' + state.workspaceFiles.length + ' đường dẫn'
+                : '');
+        projectContextSummary.title = allFiles.concat(
+          state.projectContextEnabled ? state.workspaceFiles : []
+        ).join(' | ');
+        projectContextEnabledCheckbox.checked =
+          Boolean(state.projectContextEnabled);
+      }
+
       function renderHistory() {
         historyPanel.hidden = !historyOpen;
         chatThread.hidden = historyOpen;
@@ -2055,6 +3343,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       }
 
       function renderMessages() {
+        if (state.isLoading) {
+          if (!analysisStartedAt) {
+            analysisStartedAt = Date.now();
+          }
+          if (analysisElapsedTimer === null) {
+            analysisElapsedTimer = setInterval(updateAnalysisElapsed, 1000);
+          }
+        } else {
+          analysisStartedAt = 0;
+          if (analysisElapsedTimer !== null) {
+            clearInterval(analysisElapsedTimer);
+            analysisElapsedTimer = null;
+          }
+        }
+
         if (!state.messages || state.messages.length === 0) {
           chatThread.innerHTML =
             '<div class="empty-state">' +
@@ -2086,6 +3389,81 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                     '<span class="msg-level-tag">' + escapeHtml(LEVEL_LABELS[msg.level] || msg.level) + '</span>' +
                   '</div>' +
                 '</article>';
+            } else if (msg.role === 'contextRequest') {
+              const filesHtml = msg.requiredContext
+                .map(function (path) {
+                  return '<li>' + escapeHtml(path) + '</li>';
+                })
+                .join('');
+              const actionHtml = msg.status === 'pending'
+                ? '<div class="msg-actions">' +
+                    '<button type="button" class="context-allow-btn" data-action="allow-context" data-request-id="' +
+                    escapeHtml(msg.id) + '">Cho phép một lần</button>' +
+                    '<button type="button" class="context-deny-btn" data-action="deny-context" data-request-id="' +
+                    escapeHtml(msg.id) + '">Bỏ qua</button>' +
+                  '</div>'
+                : '<div class="msg-body">' +
+                    escapeHtml(
+                      msg.status === 'reading'
+                        ? 'Đang đọc các file đã được cho phép...'
+                        : msg.status === 'allowed'
+                          ? 'Đã cho phép đọc và gửi các file này.'
+                          : msg.status === 'denied'
+                            ? 'Đã từ chối; các file này chưa được đọc.'
+                            : 'Không thể đọc các file được yêu cầu.'
+                    ) +
+                  '</div>';
+              html +=
+                '<article class="msg context-request">' +
+                  '<div class="msg-header">' +
+                    '<span class="msg-role">AI cần thêm ngữ cảnh</span>' +
+                    '<span>' + escapeHtml(msg.timestamp) + '</span>' +
+                  '</div>' +
+                  '<div class="msg-body">' + renderMarkdown(msg.answer) + '</div>' +
+                  '<ul class="context-request-files">' + filesHtml + '</ul>' +
+                  '<div class="msg-body">Lệnh chỉ đọc các file trên và chỉ chạy sau khi bạn xác nhận:</div>' +
+                  '<pre class="context-request-command">' +
+                    escapeHtml(msg.powershellCommand) +
+                  '</pre>' +
+                  actionHtml +
+                '</article>';
+            } else if (msg.role === 'terminalRequest') {
+              const statusLabel = {
+                pending: 'Chờ bạn duyệt; lệnh chưa chạy.',
+                running: 'Lệnh đang chạy trong terminal...',
+                completed: 'Đã chạy xong; output đã gửi lại cho AI.',
+                denied: 'Bạn đã từ chối; lệnh chưa chạy.',
+                cancelled: 'Bạn đã dừng lệnh; không gửi yêu cầu phân tích tiếp.',
+                unavailable:
+                  'Không thể chạy tự động do thiếu workspace hoặc Shell Integration. Hãy sao chép lệnh, chạy thủ công rồi gửi output trong Terminal Log.',
+                error: 'Không thể hoàn tất lệnh terminal.',
+              }[msg.status];
+              const actionsHtml = msg.status === 'pending' || msg.status === 'unavailable'
+                ? '<div class="msg-actions">' +
+                    '<button type="button" class="context-allow-btn" data-action="allow-terminal" data-request-id="' +
+                    escapeHtml(msg.id) + '">' +
+                    (msg.status === 'pending' ? 'Duyệt và chạy một lần' : 'Thử lại trong terminal') +
+                    '</button>' +
+                    '<button type="button" class="context-deny-btn" data-action="deny-terminal" data-request-id="' +
+                    escapeHtml(msg.id) + '">Bỏ qua</button>' +
+                    '<button type="button" class="copy-btn" data-action="copy-terminal-command" data-command="' +
+                    escapeHtml(msg.command) + '">Sao chép lệnh</button>' +
+                  '</div>'
+                : '<div class="msg-body">' + escapeHtml(statusLabel) + '</div>';
+              html +=
+                '<article class="msg terminal-request">' +
+                  '<div class="msg-header">' +
+                    '<span class="msg-role">AI cần kiểm tra terminal</span>' +
+                    '<span>' + escapeHtml(msg.timestamp) + '</span>' +
+                  '</div>' +
+                  '<div class="msg-body">' + renderMarkdown(msg.answer) + '</div>' +
+                  '<div class="msg-body">Lệnh được phép chạy một lần sau khi bạn duyệt:</div>' +
+                  '<pre class="context-request-command">' +
+                    escapeHtml(msg.command) +
+                  '</pre>' +
+                  '<div class="msg-body">' + escapeHtml(statusLabel) + '</div>' +
+                  actionsHtml +
+                '</article>';
             } else if (msg.role === 'error') {
               const retryHtml = msg.retryable
                 ? '<div class="msg-actions"><button type="button" class="retry-btn" data-action="retry-last">Thử lại</button></div>'
@@ -2112,17 +3490,131 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
               let specialBlocks = '';
 
               if (msg.suggestedCode !== null && msg.suggestedCode !== undefined) {
+                const canApplyTarget = Boolean(
+                  msg.targetRange && msg.targetApplicable
+                );
+                const targetLabel = canApplyTarget && msg.targetRange
+                  ? 'File đích: ' + escapeHtml(msg.targetRange.relative_path) +
+                    ' (dòng ' + msg.targetRange.start_line + '-' + msg.targetRange.end_line + ')'
+                  : 'Chưa xác thực được file đích trong ngữ cảnh đã gửi. Hãy phân tích lại để áp dụng an toàn.';
                 specialBlocks +=
                   '<div class="suggested-fix">' +
                     '<div class="suggested-fix-header">' +
                       '<span>Code Preview</span>' +
                       '<div class="suggested-fix-actions">' +
                         '<button type="button" class="copy-btn" data-copy-target="suggested">Sao chép</button>' +
-                        '<button type="button" class="apply-btn" data-action="apply-fix" data-message-id="' + escapeHtml(msg.id) + '">Áp dụng sửa</button>' +
+                        (canApplyTarget
+                          ? '<button type="button" class="apply-btn" data-action="apply-fix" data-message-id="' + escapeHtml(msg.id) + '">Mở Diff đúng file</button>'
+                          : '') +
                       '</div>' +
                     '</div>' +
+                    '<div class="suggested-target">' + targetLabel + '</div>' +
                     '<pre><code>' + escapeHtml(msg.suggestedCode) + '</code></pre>' +
                   '</div>';
+              }
+
+              const analysisLimitations = Array.isArray(msg.analysisLimitations)
+                ? msg.analysisLimitations
+                : [];
+              if (
+                msg.validation ||
+                (msg.confidence !== null && msg.confidence !== undefined) ||
+                analysisLimitations.length > 0
+              ) {
+                const validationSummary = msg.validation
+                  ? msg.validation.status === 'passed'
+                    ? 'Đầu ra đã qua kiểm tra schema/guardrail'
+                    : 'Đầu ra chưa qua kiểm tra schema/guardrail'
+                  : 'Chưa có trạng thái kiểm tra từ AI Engine';
+                const validationNote = msg.validation
+                  ? 'Trạng thái này không xác nhận code đã chạy thành công.'
+                  : 'Không có kết quả xác nhận code đã chạy thành công.';
+                let metadataItems =
+                  '<div class="ref-item">' +
+                    '<div>' + escapeHtml(validationSummary) + '</div>' +
+                    '<div class="ref-meta">' + escapeHtml(validationNote) + '</div>' +
+                    (msg.validation
+                      ? '<div class="ref-meta">Số lần tạo lại: ' +
+                        escapeHtml(String(msg.validation.retries)) + '</div>'
+                      : '') +
+                  '</div>';
+                if (
+                  typeof msg.confidence === 'number' &&
+                  Number.isFinite(msg.confidence)
+                ) {
+                  metadataItems +=
+                    '<div class="ref-item">' +
+                      '<div>Độ tin cậy ước tính của AI: ' +
+                        Math.round(msg.confidence * 100) + '%</div>' +
+                      '<div class="ref-meta">Đây là ước lượng của mô hình, không phải xác suất đã hiệu chuẩn.</div>' +
+                    '</div>';
+                }
+                if (analysisLimitations.length > 0) {
+                  metadataItems += analysisLimitations
+                    .map(function (limitation) {
+                      return '<div class="ref-item">' + escapeHtml(limitation) + '</div>';
+                    })
+                    .join('');
+                }
+                specialBlocks +=
+                  '<details class="references-box">' +
+                    '<summary>' + escapeHtml(validationSummary) +
+                      (analysisLimitations.length > 0
+                        ? ' · ' + analysisLimitations.length + ' giới hạn phân tích'
+                        : '') +
+                    '</summary>' +
+                    '<div class="ref-list">' + metadataItems + '</div>' +
+                  '</details>';
+              }
+
+              if (Array.isArray(msg.findings) && msg.findings.length > 0) {
+                const categoryLabels = {
+                  SYNTAX: 'Cú pháp',
+                  TYPE: 'Kiểu dữ liệu',
+                  NAME_RESOLUTION: 'Tên biến/hàm',
+                  RUNTIME: 'Lỗi khi chạy',
+                  LOGIC: 'Logic',
+                  BUSINESS_RULE: 'Quy tắc nghiệp vụ',
+                  ENVIRONMENT_DEPENDENCY: 'Môi trường / phụ thuộc',
+                  UNKNOWN: 'Chưa phân loại',
+                };
+                const statusLabels = {
+                  CONFIRMED: 'Đã xác nhận',
+                  SUSPECTED: 'Nghi vấn',
+                  INSUFFICIENT_EVIDENCE: 'Chưa đủ bằng chứng',
+                  NO_VIOLATION_OBSERVED: 'Không phát hiện vi phạm',
+                };
+                const findingItems = msg.findings.map(function (finding) {
+                  const location = finding.error_location
+                    ? (finding.error_location.relative_path || '') +
+                      (finding.error_location.line
+                        ? ':' + finding.error_location.line
+                        : '')
+                    : '';
+                  const evidence = (finding.evidence || [])
+                    .map(function (item) {
+                      return '<div class="finding-evidence">' + escapeHtml(item) + '</div>';
+                    })
+                    .join('');
+                  return (
+                    '<div class="finding-item">' +
+                      '<strong>' + escapeHtml(categoryLabels[finding.category] || finding.category) +
+                        ' · ' + escapeHtml(finding.error_type) + '</strong>' +
+                      '<div class="finding-meta">' +
+                        escapeHtml(statusLabels[finding.finding_status] || finding.finding_status) +
+                        ' · ' + Math.round(finding.confidence * 100) + '%' +
+                        (location ? ' · ' + escapeHtml(location) : '') +
+                      '</div>' +
+                      '<div>' + escapeHtml(finding.root_cause) + '</div>' +
+                      evidence +
+                    '</div>'
+                  );
+                }).join('');
+                specialBlocks +=
+                  '<details class="references-box finding-box">' +
+                    '<summary>Phát hiện sơ bộ (' + msg.findings.length + ')</summary>' +
+                    '<div class="ref-list">' + findingItems + '</div>' +
+                  '</details>';
               }
 
               if (Array.isArray(msg.references) && msg.references.length > 0) {
@@ -2163,15 +3655,33 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                 '<div class="loading-left">' +
                   '<span class="spinner"></span>' +
                   '<span>' + escapeHtml(phaseText) + '</span>' +
+                  '<span class="analysis-elapsed" id="analysis-elapsed"></span>' +
                 '</div>' +
                 '<button type="button" class="cancel-btn" data-action="cancel-request">Dừng</button>' +
               '</div>';
           }
 
           chatThread.innerHTML = html;
+          updateAnalysisElapsed();
         }
 
         chatThread.scrollTop = chatThread.scrollHeight;
+      }
+
+      function updateAnalysisElapsed() {
+        const elapsedElement = document.getElementById('analysis-elapsed');
+        if (!elapsedElement || !analysisStartedAt) {
+          return;
+        }
+
+        const totalSeconds = Math.floor((Date.now() - analysisStartedAt) / 1000);
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        const elapsed = hours > 0
+          ? hours + ':' + String(minutes).padStart(2, '0') + ':' + String(seconds).padStart(2, '0')
+          : minutes + ':' + String(seconds).padStart(2, '0');
+        elapsedElement.textContent = 'Đã chờ ' + elapsed;
       }
 
       function updateTerminalBadge() {
@@ -2210,11 +3720,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         terminalLogInput.disabled = state.isLoading;
         includeTerminalCheckbox.disabled = state.isLoading;
         includeTerminalCheckbox.checked = Boolean(state.includeTerminal);
+        selectProjectFilesBtn.disabled = state.isLoading;
+        clearProjectFilesBtn.disabled = state.isLoading;
+        projectContextEnabledCheckbox.disabled = state.isLoading;
       }
 
       function renderAll() {
         renderHealth();
         renderContext();
+        renderProjectFiles();
         renderHistory();
         renderMessages();
         renderControls();
@@ -2358,6 +3872,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         });
       });
 
+      selectProjectFilesBtn.addEventListener('click', function () {
+        vscode.postMessage({ command: 'selectProjectFiles' });
+      });
+
+      clearProjectFilesBtn.addEventListener('click', function () {
+        vscode.postMessage({ command: 'clearProjectFiles' });
+      });
+
+      projectContextEnabledCheckbox.addEventListener('change', function () {
+        vscode.postMessage({
+          command: 'setProjectContext',
+          enabled: Boolean(projectContextEnabledCheckbox.checked)
+        });
+      });
+
       terminalLogInput.addEventListener('input', updateTerminalBadge);
 
       for (const btn of levelButtons) {
@@ -2389,6 +3918,49 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         const cancelBtn = target.closest('[data-action="cancel-request"]');
         if (cancelBtn) {
           vscode.postMessage({ command: 'cancelRequest' });
+          return;
+        }
+
+        const allowContextBtn = target.closest('[data-action="allow-context"]');
+        if (allowContextBtn) {
+          vscode.postMessage({
+            command: 'allowContextRequest',
+            requestId: allowContextBtn.getAttribute('data-request-id') || ''
+          });
+          return;
+        }
+
+        const denyContextBtn = target.closest('[data-action="deny-context"]');
+        if (denyContextBtn) {
+          vscode.postMessage({
+            command: 'denyContextRequest',
+            requestId: denyContextBtn.getAttribute('data-request-id') || ''
+          });
+          return;
+        }
+
+        const allowTerminalBtn = target.closest('[data-action="allow-terminal"]');
+        if (allowTerminalBtn) {
+          vscode.postMessage({
+            command: 'allowTerminalRequest',
+            requestId: allowTerminalBtn.getAttribute('data-request-id') || ''
+          });
+          return;
+        }
+
+        const denyTerminalBtn = target.closest('[data-action="deny-terminal"]');
+        if (denyTerminalBtn) {
+          vscode.postMessage({
+            command: 'denyTerminalRequest',
+            requestId: denyTerminalBtn.getAttribute('data-request-id') || ''
+          });
+          return;
+        }
+
+        const copyTerminalCommandBtn = target.closest('[data-action="copy-terminal-command"]');
+        if (copyTerminalCommandBtn) {
+          const command = copyTerminalCommandBtn.getAttribute('data-command') || '';
+          vscode.postMessage({ command: 'copyText', text: command });
           return;
         }
 
@@ -2449,6 +4021,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           } else if (msg.type === 'contextUpdate') {
             state.context = msg.context;
             renderContext();
+          } else if (msg.type === 'contextSelectionUpdate') {
+            state.selectedProjectFiles = msg.files || [];
+            state.relatedProjectFiles = msg.relatedFiles || [];
+            state.workspaceFiles = msg.workspaceFiles || [];
+            renderProjectFiles();
           } else if (msg.type === 'healthUpdate') {
             state.health = msg.health;
             renderHealth();

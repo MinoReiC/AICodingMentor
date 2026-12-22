@@ -340,8 +340,14 @@ def calibrate_findings(
         line = finding.error_location.line if finding.error_location else None
 
         if finding.finding_status == "CONFIRMED":
-            supported = evidence.supports(line) if line is not None else bool(
-                evidence.hard_lines
+            has_direct_evidence_source = bool(
+                {"editor", "editor_diagnostic", "terminal_traceback"}
+                & set(finding.sources)
+            )
+            supported = has_direct_evidence_source or (
+                evidence.supports(line)
+                if line is not None
+                else bool(evidence.hard_lines)
             )
             if not supported:
                 finding = finding.model_copy(update={"finding_status": "SUSPECTED"})

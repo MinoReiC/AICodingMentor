@@ -4,7 +4,7 @@ import {
   SidebarRuntimeSettings,
 } from './providers/MentorSidebarProvider';
 import {
-  DEFAULT_ANALYZE_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   DEFAULT_MAX_CODE_LINES,
   MentorApiClient,
   MentorClientConfig,
@@ -21,7 +21,7 @@ function readExtensionConfig(clientId?: string): MentorClientConfig {
     backendBaseUrl: config.get<string>('backendBaseUrl', 'http://localhost:8000'),
     requestTimeoutMs: config.get<number>(
       'requestTimeoutMs',
-      DEFAULT_ANALYZE_TIMEOUT_MS
+      DEFAULT_REQUEST_TIMEOUT_MS
     ),
     maxCodeLines: config.get<number>('maxCodeLines', DEFAULT_MAX_CODE_LINES),
     includeTerminalByDefault: config.get<boolean>(
@@ -45,6 +45,10 @@ function readSidebarRuntimeSettings(): SidebarRuntimeSettings {
     ),
     autoCollectDiagnostics: config.get<boolean>(
       'autoCollectDiagnostics',
+      true
+    ),
+    autoCollectRelatedFiles: config.get<boolean>(
+      'autoCollectRelatedFiles',
       true
     ),
   };
