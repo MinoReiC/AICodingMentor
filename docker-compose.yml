@@ -27,7 +27,7 @@ services:
     env_file:
       - ./moudle-3/.env
     environment:
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11435}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5-coder:3b}
       AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-22}
       CHROMA_PATH: /data/chroma_db
@@ -39,7 +39,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - chroma_data:/data/chroma_db
-      - D:/RAG_AI_MENTOR/hf_cache:/data/hf_cache
+      - hf_cache:/data/hf_cache
     healthcheck:
       test:
         [
@@ -95,3 +95,4 @@ volumes:
   pgdata:
   chroma_data:
   backend_uploads:
+  hf_cache:
