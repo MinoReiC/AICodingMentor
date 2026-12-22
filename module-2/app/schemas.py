@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 SelectedLevel = Literal["BASIC_HINT", "DETAILED_EXPLANATION", "SOLUTION"]
 HintLevel = Literal["Level 1", "Level 2", "Level 3"]
+AnalysisMode = Literal["AUTO", "STANDARD", "BUSINESS_DOCS"]
+ResolvedAnalysisMode = Literal["STANDARD", "BUSINESS_DOCS"]
 ConfidenceLevel = Literal["LOW", "MEDIUM", "HIGH"]
 ValidationStatus = Literal["passed", "partial", "failed"]
 CheckStatus = Literal["passed", "failed", "skipped", "warning"]
@@ -68,6 +70,8 @@ class DebugAnalyzeRequest(BaseModel):
     terminal_log: str | None = None
     file_context: FileContext | None = None
     use_user_docs: bool = True
+    analysis_mode: AnalysisMode = "AUTO"
+    selected_document_ids: list[UUID] = Field(default_factory=list, max_length=20)
 
     @field_validator("request_id", "session_id")
     @classmethod
@@ -160,6 +164,8 @@ class DebugAnalyzeResponse(BaseModel):
     references: list[ReferenceItem] = Field(default_factory=list)
     confidence: ConfidenceReport | None = None
     validation: ValidationReport | None = None
+    analysis_mode: ResolvedAnalysisMode = "STANDARD"
+    used_user_docs: list[str] = Field(default_factory=list)
     error: ErrorDetail | None = None
 
 
@@ -181,6 +187,9 @@ class Contract2DiagnoseRequest(BaseModel):
     session_id: str
     user_id: str
     use_user_docs: bool = True
+    analysis_mode: ResolvedAnalysisMode = "STANDARD"
+    selected_document_ids: list[str] = Field(default_factory=list)
+    user_doc_names: list[str] = Field(default_factory=list)
     message: str = ""
     code_snippet: str = ""
     relative_path: str | None = None
@@ -199,7 +208,7 @@ class DocumentItemResponse(BaseModel):
     scope: Literal["USER", "GLOBAL"]
     user_id: str | None = None
     file_name: str
-    file_type: Literal["pdf", "docx"]
+    file_type: Literal["pdf", "docx", "txt", "md"]
     file_size_bytes: int
     status: Literal["PROCESSING", "SUCCESS", "FAILED"]
     chunk_count: int = 0

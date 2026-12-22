@@ -13,6 +13,7 @@ import { ClientIdentityService } from './services/clientIdentity';
 import { ContextCollector } from './services/contextCollector';
 import { DIFF_SCHEME, SuggestedCodeContentProvider } from './services/diffProvider';
 import { MockMentorService } from './services/mockMentorService';
+import { TerminalCaptureService } from './services/terminalCapture';
 
 function readExtensionConfig(clientId?: string): MentorClientConfig {
   const config = vscode.workspace.getConfiguration('aiCodingMentor');
@@ -53,6 +54,7 @@ function readSidebarRuntimeSettings(): SidebarRuntimeSettings {
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const clientIdentity = new ClientIdentityService(context.globalState);
   await clientIdentity.ensureInitialized();
+  console.info('[AI Coding Mentor] Extension activated cleanly.');
 
   const contextCollector = new ContextCollector();
   const mockService = new MockMentorService();
@@ -62,11 +64,38 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     () => clientIdentity.getClientId()
   );
   const diffProvider = new SuggestedCodeContentProvider();
+  const terminalCapture = new TerminalCaptureService(true);
   const setUseMockMode = async (enabled: boolean): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
-    await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Global);
+    const inspected = cfg.inspect<boolean>('useMockMode');
+    try {
+      await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Global);
+    } catch {
+      // Ignore if global settings are read-only in this environment.
+    }
     if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-      await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Workspace);
+      if (inspected?.workspaceValue !== undefined) {
+        try {
+          await cfg.update('useMockMode', enabled, vscode.ConfigurationTarget.Workspace);
+        } catch {
+          // Ignore if workspace configuration is read-only.
+        }
+      }
+      for (const folder of vscode.workspace.workspaceFolders) {
+        const folderCfg = vscode.workspace.getConfiguration('aiCodingMentor', folder.uri);
+        const folderInspected = folderCfg.inspect<boolean>('useMockMode');
+        if (folderInspected?.workspaceFolderValue !== undefined || folderInspected?.workspaceValue !== undefined) {
+          try {
+            await folderCfg.update(
+              'useMockMode',
+              enabled,
+              vscode.ConfigurationTarget.WorkspaceFolder
+            );
+          } catch {
+            // Ignore if folder .vscode/settings.json is read-only or unavailable.
+          }
+        }
+      }
     }
   };
 
@@ -77,11 +106,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     readSidebarRuntimeSettings,
     async () => {
       await setUseMockMode(false);
-    }
+    },
+    terminalCapture
   );
+  void sidebarProvider.refreshHealth();
 
   context.subscriptions.push(
     diffProvider,
+    terminalCapture,
+    terminalCapture.onDidChange(() => {
+      sidebarProvider.refreshTerminalCapture();
+    }),
     vscode.workspace.registerTextDocumentContentProvider(
       DIFF_SCHEME,
       diffProvider

@@ -16,6 +16,7 @@ from app.schemas import (
     DebugAnalyzeResponse,
     HintLevel,
     HistoryMessage,
+    ResolvedAnalysisMode,
     SelectedLevel,
     ValidationCheck,
     ValidationReport,
@@ -28,7 +29,121 @@ LEVEL_TO_HINT: dict[SelectedLevel, HintLevel] = {
     "DETAILED_EXPLANATION": "Level 2",
     "SOLUTION": "Level 3",
 }
+_BUSINESS_DOC_KEYWORDS = (
+    "tài liệu cá nhân",
+    "tài liệu đã tải",
+    "tài liệu đã upload",
+    "tài liệu business",
+    "theo tài liệu",
+    "theo spec",
+    "theo srs",
+    "quy định nghiệp vụ",
+    "quy tắc nghiệp vụ",
+    "lỗi nghiệp vụ",
+    "lỗi business",
+    "business rule",
+    "business logic",
+    "nghiệp vụ",
+)
 logger = logging.getLogger(__name__)
+
+
+def _message_mentions_business_docs(message: str) -> bool:
+    normalized = " ".join((message or "").casefold().split())
+    return any(keyword in normalized for keyword in _BUSINESS_DOC_KEYWORDS)
+
+
+def _resolve_business_doc_context(
+    req: DebugAnalyzeRequest,
+    *,
+    client_id: str,
+    request_id: str,
+) -> tuple[ResolvedAnalysisMode, bool, list[str], list[str]]:
+    """Pre-check user RAG documents and intent at Backend before invoking AI Engine."""
+    requested_ids = [str(doc_id) for doc_id in req.selected_document_ids]
+
+    if req.analysis_mode == "STANDARD" or not req.use_user_docs:
+        if requested_ids and req.analysis_mode == "STANDARD":
+            db.log_audit(request_id, "business_doc_precheck", 400, "INVALID_PAYLOAD")
+            raise AppException(
+                400,
+                "INVALID_PAYLOAD",
+                "Không thể đính kèm tài liệu cá nhân khi đang ép chế độ STANDARD.",
+            )
+        return "STANDARD", False, [], []
+
+    intent_requires_docs = (
+        req.analysis_mode == "BUSINESS_DOCS"
+        or bool(requested_ids)
+        or (req.analysis_mode == "AUTO" and _message_mentions_business_docs(req.message))
+    )
+    if not intent_requires_docs:
+        return "STANDARD", False, [], []
+
+    user_docs = db.list_rag_documents(scope="USER", user_id=client_id)
+    docs_by_id = {doc["document_id"]: doc for doc in user_docs}
+    ready_docs = [
+        doc
+        for doc in user_docs
+        if doc.get("status") == "SUCCESS" and int(doc.get("chunk_count") or 0) > 0
+    ]
+    processing_docs = [doc for doc in user_docs if doc.get("status") == "PROCESSING"]
+
+    if requested_ids:
+        selected_docs: list[dict] = []
+        for doc_id in requested_ids:
+            doc = docs_by_id.get(doc_id)
+            if doc is None:
+                db.log_audit(request_id, "business_doc_precheck", 400, "USER_DOC_INVALID")
+                raise AppException(
+                    400,
+                    "USER_DOC_INVALID",
+                    "Tài liệu cá nhân được chọn không tồn tại hoặc không thuộc quyền sở hữu của bạn.",
+                )
+            if doc.get("status") == "PROCESSING":
+                db.log_audit(request_id, "business_doc_precheck", 400, "USER_DOCS_NOT_READY")
+                raise AppException(
+                    400,
+                    "USER_DOCS_NOT_READY",
+                    "Tài liệu cá nhân được chọn đang được lập chỉ mục RAG. Vui lòng đợi hoàn tất rồi thử lại.",
+                )
+            if doc.get("status") != "SUCCESS" or int(doc.get("chunk_count") or 0) <= 0:
+                db.log_audit(request_id, "business_doc_precheck", 400, "USER_DOC_INVALID")
+                raise AppException(
+                    400,
+                    "USER_DOC_INVALID",
+                    "Tài liệu cá nhân được chọn đã xử lý thất bại hoặc chưa có nội dung RAG hợp lệ.",
+                )
+            selected_docs.append(doc)
+        return (
+            "BUSINESS_DOCS",
+            True,
+            [doc["document_id"] for doc in selected_docs],
+            [doc["file_name"] for doc in selected_docs],
+        )
+
+    if ready_docs:
+        return (
+            "BUSINESS_DOCS",
+            True,
+            [doc["document_id"] for doc in ready_docs],
+            [doc["file_name"] for doc in ready_docs],
+        )
+
+    if processing_docs:
+        db.log_audit(request_id, "business_doc_precheck", 400, "USER_DOCS_NOT_READY")
+        raise AppException(
+            400,
+            "USER_DOCS_NOT_READY",
+            "Tài liệu cá nhân của bạn đang được lập chỉ mục RAG. Vui lòng đợi hoàn tất rồi thử lại.",
+        )
+
+    db.log_audit(request_id, "business_doc_precheck", 400, "USER_DOCS_REQUIRED")
+    raise AppException(
+        400,
+        "USER_DOCS_REQUIRED",
+        "Chưa có tài liệu cá nhân RAG hợp lệ nào để kiểm tra theo nghiệp vụ. Hãy tải lên (.pdf, .docx, .md, .txt) trong mục Tài liệu trước khi gửi — Backend đã chặn sớm để không tốn token AI.",
+    )
 
 
 def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
@@ -82,6 +197,19 @@ def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
                 "Bổ sung snippet quanh lỗi và test tối thiểu tái hiện trước khi chọn bản sửa."
             )
 
+    mock_refs = [
+        {
+            "title": name,
+            "source": f"{name}#page=1",
+            "programming_language": "plaintext",
+            "snippet": f"Quy tắc nghiệp vụ mô phỏng trích từ {name}.",
+            "document_id": doc_id,
+            "page": 1,
+            "relevance": 0.92,
+        }
+        for doc_id, name in zip(payload.selected_document_ids, payload.user_doc_names)
+    ]
+
     return {
         "request_id": payload.request_id,
         "session_id": payload.session_id,
@@ -90,7 +218,7 @@ def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
         "level": payload.hint_level,
         "answer": answer,
         "suggested_code": suggested_code,
-        "references": [],
+        "references": mock_refs,
         "confidence": {"level": "MEDIUM", "basis": ["Response mock, không phải kết quả Ollama thật."]},
         "validation": {
             "status": "partial",
@@ -159,6 +287,10 @@ async def run_debug_orchestration(
         db.log_audit(request_id, "session_access", 404, "SESSION_NOT_FOUND")
         raise AppException(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên debugging được yêu cầu.")
 
+    resolved_analysis_mode, effective_use_user_docs, resolved_doc_ids, used_user_doc_names = (
+        _resolve_business_doc_context(req, client_id=client_id, request_id=request_id)
+    )
+
     parsed_error = parse_error_context(req.language or "plaintext", req.diagnostics, req.terminal_log)
     code_snippet, line_offset = extract_code_window(req.code, req.file_context, parsed_error.error_line)
     raw_history = db.get_recent_messages(session_id, client_id=client_id, limit=5)
@@ -175,7 +307,10 @@ async def run_debug_orchestration(
         request_id=request_id,
         session_id=session_id,
         user_id=user_id,
-        use_user_docs=req.use_user_docs,
+        use_user_docs=effective_use_user_docs,
+        analysis_mode=resolved_analysis_mode,
+        selected_document_ids=resolved_doc_ids,
+        user_doc_names=used_user_doc_names,
         message=req.message,
         code_snippet=code_snippet,
         relative_path=req.file_context.relative_path if req.file_context else None,
@@ -337,5 +472,7 @@ async def run_debug_orchestration(
         references=ai_response.references,
         confidence=ai_response.confidence,
         validation=ai_response.validation,
+        analysis_mode=resolved_analysis_mode,
+        used_user_docs=used_user_doc_names,
         error=None,
     )

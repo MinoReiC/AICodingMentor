@@ -10,6 +10,8 @@ from app.exceptions import AppException
 ALLOWED_EXTENSIONS = {
     ".pdf": ("pdf", "application/pdf"),
     ".docx": ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ".txt": ("txt", "text/plain"),
+    ".md": ("md", "text/markdown"),
 }
 
 
@@ -29,7 +31,7 @@ async def _validate_and_save_file(
     filename = Path(file.filename or "document.pdf").name
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
-        raise AppException(400, "INVALID_FILE_TYPE", "Chỉ chấp nhận tệp định dạng .pdf hoặc .docx.")
+        raise AppException(400, "INVALID_FILE_TYPE", "Chỉ chấp nhận tệp định dạng .pdf, .docx, .md hoặc .txt.")
 
     file_type, _ = ALLOWED_EXTENSIONS[ext]
     content = await file.read()

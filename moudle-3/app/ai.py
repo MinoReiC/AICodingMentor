@@ -1,12 +1,13 @@
-"""Local Ollama adapter for structured debugging guidance."""
+"""LLM provider adapter (local Ollama + Cloud/GPU OpenAI-compatible) for structured debugging guidance."""
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import os
 import re
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,6 +19,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
 DEFAULT_TIMEOUT_SECONDS = 22
 MAX_ATTEMPTS = 3
+SUPPORTED_PROVIDERS = {"ollama", "openai_compatible"}
 logger = logging.getLogger(__name__)
 
 
@@ -53,31 +55,18 @@ class FixDraft(HintDraft):
     suggested_code: str | None
 
 
-def _read_config() -> tuple[str, str, float]:
-    config = {**dotenv_values(ENV_FILE, interpolate=False), **os.environ}
-    base_url = (config.get("OLLAMA_BASE_URL") or "").strip() or DEFAULT_BASE_URL
-    model = (config.get("OLLAMA_MODEL") or "").strip() or DEFAULT_MODEL
-    try:
-        timeout = float(config.get("AI_TIMEOUT_SECONDS") or DEFAULT_TIMEOUT_SECONDS)
-    except (TypeError, ValueError):
-        timeout = 0
-
-    if not _is_local_ollama_url(base_url):
-        raise AIServiceError("OLLAMA_BASE_URL phải trỏ đến Ollama trên máy này.")
-    if not model or any(char.isspace() for char in model):
-        raise AIServiceError("OLLAMA_MODEL không hợp lệ.")
-    if not 0 < timeout <= DEFAULT_TIMEOUT_SECONDS:
-        raise AIServiceError(f"AI_TIMEOUT_SECONDS phải lớn hơn 0 và tối đa {DEFAULT_TIMEOUT_SECONDS}.")
-    return base_url.rstrip("/"), model, timeout
+@dataclass(frozen=True)
+class LLMConfig:
+    provider: Literal["ollama", "openai_compatible"]
+    base_url: str
+    model: str
+    timeout: float
+    api_key: str = ""
+    allow_remote: bool = False
 
 
-def configured_timeout() -> float:
-    return _read_config()[2]
-
-
-def configured_ollama() -> tuple[str, str]:
-    base_url, model, _ = _read_config()
-    return base_url, model
+def _parse_bool(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _is_loopback_url(value: str) -> bool:
@@ -118,6 +107,179 @@ def _is_local_ollama_url(value: str) -> bool:
         return False
 
 
+def _is_valid_http_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return False
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            return False
+        _ = parsed.port
+        return True
+    except ValueError:
+        return False
+
+
+def _read_config() -> LLMConfig:
+    config = {**dotenv_values(ENV_FILE, interpolate=False), **os.environ}
+    raw_provider = (config.get("LLM_PROVIDER") or "ollama").strip().lower()
+    provider_aliases = {"openai": "openai_compatible"}
+    provider = provider_aliases.get(raw_provider, raw_provider)
+    if provider not in SUPPORTED_PROVIDERS:
+        raise AIServiceError(
+            f"LLM_PROVIDER '{raw_provider}' không được hỗ trợ (dùng 'ollama' hoặc 'openai_compatible').",
+            error_code="AI_CONFIGURATION_INVALID",
+        )
+
+    allow_remote = _parse_bool(config.get("ALLOW_REMOTE_OLLAMA") or config.get("LLM_ALLOW_REMOTE"))
+    api_key = (config.get("LLM_API_KEY") or config.get("OPENAI_API_KEY") or "").strip()
+
+    try:
+        timeout = float(config.get("AI_TIMEOUT_SECONDS") or DEFAULT_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        timeout = 0
+    if not 0 < timeout <= DEFAULT_TIMEOUT_SECONDS:
+        raise AIServiceError(
+            f"AI_TIMEOUT_SECONDS phải lớn hơn 0 và tối đa {DEFAULT_TIMEOUT_SECONDS}.",
+            error_code="AI_CONFIGURATION_INVALID",
+        )
+
+    if provider == "ollama":
+        base_url = (config.get("OLLAMA_BASE_URL") or config.get("LLM_BASE_URL") or "").strip() or DEFAULT_BASE_URL
+        model = (config.get("OLLAMA_MODEL") or config.get("LLM_MODEL") or "").strip() or DEFAULT_MODEL
+        if not model or any(char.isspace() for char in model):
+            raise AIServiceError("OLLAMA_MODEL không hợp lệ.", error_code="AI_CONFIGURATION_INVALID")
+        if allow_remote:
+            if not _is_valid_http_url(base_url):
+                raise AIServiceError("OLLAMA_BASE_URL phải là URL http:// hoặc https:// hợp lệ.")
+        elif not _is_local_ollama_url(base_url):
+            raise AIServiceError(
+                "OLLAMA_BASE_URL phải trỏ đến Ollama trên máy này "
+                "(hoặc bật ALLOW_REMOTE_OLLAMA=true / LLM_PROVIDER=openai_compatible để dùng GPU Server/Cloud LLM)."
+            )
+        return LLMConfig(
+            provider="ollama",
+            base_url=base_url.rstrip("/"),
+            model=model,
+            timeout=timeout,
+            api_key=api_key,
+            allow_remote=allow_remote,
+        )
+
+    base_url = (
+        config.get("LLM_BASE_URL")
+        or config.get("OPENAI_BASE_URL")
+        or config.get("OLLAMA_BASE_URL")
+        or ""
+    ).strip()
+    model = (config.get("LLM_MODEL") or config.get("OLLAMA_MODEL") or "").strip() or DEFAULT_MODEL
+    if not base_url or not _is_valid_http_url(base_url):
+        raise AIServiceError(
+            "LLM_BASE_URL phải là URL http:// hoặc https:// hợp lệ khi dùng LLM_PROVIDER=openai_compatible.",
+            error_code="AI_CONFIGURATION_INVALID",
+        )
+    if not model or any(char.isspace() for char in model):
+        raise AIServiceError("LLM_MODEL không hợp lệ.", error_code="AI_CONFIGURATION_INVALID")
+    return LLMConfig(
+        provider="openai_compatible",
+        base_url=base_url.rstrip("/"),
+        model=model,
+        timeout=timeout,
+        api_key=api_key,
+        allow_remote=True,
+    )
+
+
+def configured_timeout() -> float:
+    return _read_config().timeout
+
+
+def configured_ollama() -> tuple[str, str]:
+    cfg = _read_config()
+    return cfg.base_url, cfg.model
+
+
+def configured_llm() -> LLMConfig:
+    return _read_config()
+
+
+def _provider_label(cfg: LLMConfig) -> str:
+    return "Ollama" if cfg.provider == "ollama" else "Cloud/GPU LLM Provider"
+
+
+def _openai_chat_url(base_url: str) -> str:
+    trimmed = base_url.rstrip("/")
+    return trimmed if trimmed.endswith("/chat/completions") else f"{trimmed}/chat/completions"
+
+
+def _openai_models_url(base_url: str) -> str:
+    trimmed = base_url.rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        return trimmed[: -len("/chat/completions")] + "/models"
+    return f"{trimmed}/models"
+
+
+def _extract_json_content(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 3 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def _build_auth_headers(cfg: LLMConfig) -> dict[str, str]:
+    if not cfg.api_key:
+        return {}
+    return {"Authorization": f"Bearer {cfg.api_key}"}
+
+
+async def check_llm_health(cfg: LLMConfig | None = None) -> tuple[str, str, str]:
+    """Probe the configured LLM endpoint and return (provider, model, llm_status)."""
+    resolved = cfg or _read_config()
+    headers = _build_auth_headers(resolved)
+    req_kwargs = {"headers": headers} if headers else {}
+
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            if resolved.provider == "ollama":
+                response = await client.get(f"{resolved.base_url}/api/tags", **req_kwargs)
+                response.raise_for_status()
+                body = response.json()
+                model_tags = body.get("models", []) if isinstance(body, dict) else []
+                ready = any(
+                    item.get("name") == resolved.model or item.get("model") == resolved.model
+                    for item in model_tags
+                    if isinstance(item, dict)
+                )
+                return resolved.provider, resolved.model, ("up" if ready else "model_missing")
+
+            models_url = _openai_models_url(resolved.base_url)
+            response = await client.get(models_url, **req_kwargs)
+            if response.status_code in (401, 403):
+                return resolved.provider, resolved.model, "auth_error"
+            response.raise_for_status()
+            body = response.json()
+            entries = body.get("data", []) if isinstance(body, dict) else []
+            if not entries:
+                return resolved.provider, resolved.model, "up"
+            ready = any(
+                isinstance(item, dict)
+                and (
+                    item.get("id") == resolved.model
+                    or str(item.get("id", "")).endswith(f"/{resolved.model}")
+                )
+                for item in entries
+            )
+            return resolved.provider, resolved.model, ("up" if ready else "model_missing")
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (401, 403):
+            return resolved.provider, resolved.model, "auth_error"
+        return resolved.provider, resolved.model, "unavailable"
+    except (httpx.HTTPError, ValueError, TypeError):
+        return resolved.provider, resolved.model, "unavailable"
+
+
 async def request_guidance(
     input_data: str,
     instructions: str,
@@ -129,13 +291,16 @@ async def request_guidance(
     num_predict: int = 900,
     available_reference_ids: list[str] | None = None,
 ) -> HintDraft:
-    base_url, model, timeout = _read_config()
+    cfg = _read_config()
+    timeout = cfg.timeout
     if timeout_seconds is not None:
         timeout = min(timeout, timeout_seconds)
     if timeout <= 0:
         raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")
+
     draft_schema = FixDraft if allow_code else HintDraft
     response_schema = draft_schema.model_json_schema()
+    response_schema["additionalProperties"] = False
     response_schema["properties"]["steps"].update(minItems=step_count, maxItems=step_count)
     required_fields = list(response_schema.get("required") or [])
     if "reference_ids" not in required_fields:
@@ -148,45 +313,114 @@ async def request_guidance(
             ref_prop["description"] = "List of matching reference IDs (e.g. REF-1) from retrieved chunks."
         else:
             ref_prop["maxItems"] = 0
+
+    provider_name = _provider_label(cfg)
     base_instructions = instructions
+    if cfg.provider == "openai_compatible":
+        schema_keys = '"steps", "reference_ids"' + (', "suggested_code"' if allow_code else "")
+        base_instructions = (
+            f"{instructions}\n"
+            f"BẮT BUỘC trả về JSON hợp lệ duy nhất khớp chính xác các khóa ({schema_keys}); "
+            f"mảng steps có đúng {step_count} phần tử chuỗi không rỗng."
+        )
+
     base_messages = [
         {"role": "system", "content": base_instructions},
         {"role": "user", "content": input_data},
     ]
-    payload = {
-        "model": model,
-        "messages": list(base_messages),
-        "format": response_schema,
-        "stream": False,
-        "keep_alive": "15m",
-        "options": {"temperature": 0.1, "num_predict": num_predict},
-    }
+
+    if cfg.provider == "ollama":
+        endpoint = f"{cfg.base_url}/api/chat"
+        payload: dict = {
+            "model": cfg.model,
+            "messages": list(base_messages),
+            "format": response_schema,
+            "stream": False,
+            "keep_alive": "15m",
+            "options": {"temperature": 0.1, "num_predict": num_predict},
+        }
+    else:
+        endpoint = _openai_chat_url(cfg.base_url)
+        payload = {
+            "model": cfg.model,
+            "messages": list(base_messages),
+            "temperature": 0.1,
+            "max_tokens": num_predict,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "mentor_guidance",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            },
+        }
+
+    headers = _build_auth_headers(cfg)
+    use_json_object_fallback = False
 
     try:
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(timeout=timeout) as client:
                 for attempt in range(MAX_ATTEMPTS):
-                    payload["options"]["temperature"] = 0.1 if attempt == 0 else (0.25 + 0.15 * attempt)
+                    temp = 0.1 if attempt == 0 else (0.25 + 0.15 * attempt)
+                    if cfg.provider == "ollama":
+                        payload["options"]["temperature"] = temp
+                    else:
+                        payload["temperature"] = temp
+                        if use_json_object_fallback:
+                            payload["response_format"] = {"type": "json_object"}
+
                     try:
-                        response = await client.post(f"{base_url}/api/chat", json=payload)
+                        post_kwargs = {"json": payload}
+                        if headers:
+                            post_kwargs["headers"] = headers
+                        response = await client.post(endpoint, **post_kwargs)
+
+                        # Some OpenAI-compatible gateways support json_object but reject json_schema with HTTP 400/422.
+                        if (
+                            cfg.provider == "openai_compatible"
+                            and response.status_code in (400, 422)
+                            and not use_json_object_fallback
+                        ):
+                            use_json_object_fallback = True
+                            payload["response_format"] = {"type": "json_object"}
+                            retry_kwargs = {"json": payload}
+                            if headers:
+                                retry_kwargs["headers"] = headers
+                            response = await client.post(endpoint, **retry_kwargs)
+
                         response.raise_for_status()
                         data = response.json()
-                        content = data.get("message", {}).get("content")
+                        if cfg.provider == "ollama":
+                            content = data.get("message", {}).get("content")
+                        else:
+                            choices = data.get("choices") or []
+                            content = (
+                                choices[0].get("message", {}).get("content")
+                                if choices and isinstance(choices[0], dict)
+                                else None
+                            )
                         if not isinstance(content, str) or not content.strip():
-                            raise ValueError("Ollama returned empty content")
-                        draft = draft_schema.model_validate_json(content)
+                            raise ValueError(f"{provider_name} returned empty content")
+
+                        normalized_content = _extract_json_content(content)
+                        draft = draft_schema.model_validate_json(normalized_content)
                         if len(draft.steps) != step_count or not all(step.strip() for step in draft.steps):
-                            raise ValueError("Ollama returned an incomplete set of steps")
+                            raise ValueError(f"{provider_name} returned an incomplete set of steps")
+
                         violations = output_validator(draft) if output_validator else []
                         if violations:
                             logger.warning(
-                                "ollama_output_guard_rejected attempt=%s violations=%s",
+                                "llm_output_guard_rejected provider=%s attempt=%s violations=%s",
+                                cfg.provider,
                                 attempt + 1,
                                 "|".join(violations),
                             )
                             if attempt == MAX_ATTEMPTS - 1:
                                 raise AIServiceError(
-                                    "Ollama tiếp tục vi phạm quy tắc nội dung sau hai lần tạo lại.",
+                                    f"{provider_name} tiếp tục vi phạm quy tắc nội dung sau hai lần tạo lại.",
                                     error_code="GUARDRAIL_VIOLATION",
                                 )
                             if allow_code:
@@ -232,24 +466,35 @@ async def request_guidance(
                             continue
                         return draft
                     except httpx.HTTPStatusError as error:
-                        if error.response.status_code == 404:
+                        status_code = error.response.status_code
+                        if status_code in (401, 403):
                             raise AIServiceError(
-                                f"Không tìm thấy model Ollama '{model}'. Hãy tải model này bằng lệnh ollama pull."
+                                f"Xác thực với {provider_name} thất bại (kiểm tra LLM_API_KEY).",
+                                status_code=503,
+                                error_code="AI_CONFIGURATION_INVALID",
                             ) from None
-                        if error.response.status_code not in (408, 429, 500, 502, 503, 504):
-                            raise AIServiceError("Ollama từ chối yêu cầu chẩn đoán.") from None
+                        if status_code == 404:
+                            hint = (
+                                f"Không tìm thấy model '{cfg.model}' tại {provider_name}. Hãy kiểm tra tên model hoặc tải model."
+                                if cfg.provider == "ollama"
+                                else f"Không tìm thấy endpoint hoặc model '{cfg.model}' tại {provider_name}."
+                            )
+                            raise AIServiceError(hint) from None
+                        if status_code not in (408, 429, 500, 502, 503, 504):
+                            raise AIServiceError(f"{provider_name} từ chối yêu cầu chẩn đoán.") from None
                         if attempt == MAX_ATTEMPTS - 1:
-                            raise AIServiceError("Ollama đang bận hoặc không thể xử lý yêu cầu.") from None
+                            raise AIServiceError(f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).") from None
                     except (ValueError, ValidationError):
                         if attempt == MAX_ATTEMPTS - 1:
-                            raise AIServiceError("Ollama trả về nội dung không đúng cấu trúc yêu cầu.") from None
+                            raise AIServiceError(f"{provider_name} trả về nội dung không đúng cấu trúc yêu cầu.") from None
 
                     await asyncio.sleep(0.2 * (attempt + 1))
     except (TimeoutError, httpx.TimeoutException):
-        raise AIRequestTimeout("Ollama vượt quá ngân sách thời gian xử lý.") from None
+        raise AIRequestTimeout(f"{provider_name} vượt quá ngân sách thời gian xử lý.") from None
     except AIServiceError:
         raise
     except httpx.HTTPError:
-        raise AIServiceError("Không thể kết nối tới Ollama cục bộ.") from None
+        location = "Ollama cục bộ" if cfg.provider == "ollama" and not cfg.allow_remote else provider_name
+        raise AIServiceError(f"Không thể kết nối tới {location}.") from None
 
-    raise AIServiceError("Ollama không trả về hướng dẫn hợp lệ.")
+    raise AIServiceError(f"{provider_name} không trả về hướng dẫn hợp lệ.")

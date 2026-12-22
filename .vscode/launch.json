@@ -1,10 +1,24 @@
 {
   "version": "0.2.0",
   "configurations": [
-    
-
     {
-      "name": "Run AI Coding Mentor Extension",
+      "name": "Run AI Coding Mentor Extension (Clean - No Other Extensions)",
+      "type": "extensionHost",
+      "request": "launch",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}/module-1",
+        "--disable-extensions"
+      ],
+      "outFiles": [
+        "${workspaceFolder}/module-1/dist/**/*.js"
+      ],
+      "env": {
+        "NODE_NO_WARNINGS": "1"
+      },
+      "preLaunchTask": "module-1: compile"
+    },
+    {
+      "name": "Run AI Coding Mentor Extension (With All Extensions)",
       "type": "extensionHost",
       "request": "launch",
       "args": [
@@ -13,6 +27,9 @@
       "outFiles": [
         "${workspaceFolder}/module-1/dist/**/*.js"
       ],
+      "env": {
+        "NODE_NO_WARNINGS": "1"
+      },
       "preLaunchTask": "module-1: compile"
     }
   ]

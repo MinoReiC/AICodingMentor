@@ -1,0 +1,4 @@
+# Quy tắc Kho hàng & Giao nhanh (Text Business Spec — Test nhiều tài liệu)
+1. Tồn kho khả dụng = stock_on_hand - reserved_qty; không bao giờ cho phép đặt vượt quá tồn kho khả dụng.
+2. Nếu trạng thái đơn là HOLD hoặc CANCELLED thì không được trừ kho khả dụng.
+3. Giao hàng hỏa tốc (EXPRESS) chỉ áp dụng cho đơn <= 10 kg và cộng phụ phí 45,000 VND.

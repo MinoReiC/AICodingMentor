@@ -2,12 +2,14 @@ import {
   AnalyzeDebugRequest,
   BackendHealthStatus,
   DebugAnalyzeResponse,
+  DocumentListResponse,
   PedagogicalLevel,
   ReferenceItem,
   SessionDetailResponse,
   SessionHistoryMessage,
   SessionListResponse,
   SessionSummary,
+  UserDocumentItem,
 } from '../types/contract';
 import { MockMentorService } from './mockMentorService';
 
@@ -34,7 +36,10 @@ export type ApiErrorCode =
   | 'API_ERROR'
   | 'SESSION_NOT_FOUND'
   | 'INVALID_RESPONSE'
-  | 'PAYLOAD_TOO_LARGE';
+  | 'PAYLOAD_TOO_LARGE'
+  | 'USER_DOCS_REQUIRED'
+  | 'USER_DOCS_NOT_READY'
+  | 'USER_DOC_INVALID';
 
 export class ApiClientError extends Error {
   public readonly code: ApiErrorCode;
@@ -240,6 +245,7 @@ export class MentorApiClient {
     if (useMockMode) {
       try {
         const mockRes = await this.mockService.analyze(request, signal);
+        this.throwIfErrorPayload(mockRes, 400);
         return this.normalizeAnalyzeResponse(mockRes, request.selected_level);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -277,31 +283,7 @@ export class MentorApiClient {
       throw this.buildHttpError(response.status, parsed);
     }
 
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      ((parsed as Record<string, unknown>).status === 'error' ||
-        ((parsed as Record<string, unknown>).error !== null &&
-          (parsed as Record<string, unknown>).error !== undefined))
-    ) {
-      const { code: serverCode, message: errMsg } = this.extractErrorInfo(parsed);
-      if (serverCode === 'SESSION_NOT_FOUND') {
-        throw new ApiClientError(
-          errMsg || 'Phiên hội thoại không tồn tại hoặc đã hết hạn.',
-          'SESSION_NOT_FOUND',
-          404,
-          'SESSION_NOT_FOUND',
-          true
-        );
-      }
-      throw new ApiClientError(
-        errMsg ?? 'Backend trả về trạng thái lỗi khi phân tích.',
-        'API_ERROR',
-        response.status,
-        serverCode,
-        true
-      );
-    }
+    this.throwIfErrorPayload(parsed, response.status);
 
     if (!this.isAnalyzeDebugResponse(parsed)) {
       throw new ApiClientError(
@@ -312,6 +294,49 @@ export class MentorApiClient {
     }
 
     return this.normalizeAnalyzeResponse(parsed, request.selected_level);
+  }
+
+  private throwIfErrorPayload(parsed: unknown, statusCode: number): void {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      ((parsed as Record<string, unknown>).status !== 'error' &&
+        ((parsed as Record<string, unknown>).error === null ||
+          (parsed as Record<string, unknown>).error === undefined))
+    ) {
+      return;
+    }
+
+    const { code: serverCode, message: errMsg } = this.extractErrorInfo(parsed);
+    if (serverCode === 'SESSION_NOT_FOUND') {
+      throw new ApiClientError(
+        errMsg || 'Phiên hội thoại không tồn tại hoặc đã hết hạn.',
+        'SESSION_NOT_FOUND',
+        404,
+        'SESSION_NOT_FOUND',
+        true
+      );
+    }
+    if (
+      serverCode === 'USER_DOCS_REQUIRED' ||
+      serverCode === 'USER_DOCS_NOT_READY' ||
+      serverCode === 'USER_DOC_INVALID'
+    ) {
+      throw new ApiClientError(
+        errMsg || 'Cần tải lên và chọn tài liệu RAG hợp lệ trước khi phân tích.',
+        serverCode,
+        400,
+        serverCode,
+        false
+      );
+    }
+    throw new ApiClientError(
+      errMsg ?? 'Backend trả về trạng thái lỗi khi phân tích.',
+      'API_ERROR',
+      statusCode,
+      serverCode,
+      true
+    );
   }
 
   public async listSessions(
@@ -479,11 +504,180 @@ export class MentorApiClient {
     }
   }
 
-  private buildHeaders(): Record<string, string> {
+  public async listDocuments(signal?: AbortSignal): Promise<DocumentListResponse> {
+    if (this.isMockMode()) {
+      return this.mockService.listDocuments();
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+
+    const docsRaw =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).documents)
+        ? ((parsed as Record<string, unknown>).documents as unknown[])
+        : [];
+    const documents = docsRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => this.normalizeDocumentItem(item))
+      .filter((doc) => doc.document_id.length > 0);
+
+    return {
+      user_id:
+        parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).user_id === 'string'
+          ? String((parsed as Record<string, unknown>).user_id)
+          : undefined,
+      documents,
+    };
+  }
+
+  public async uploadDocument(
+    fileName: string,
+    content: Uint8Array,
+    signal?: AbortSignal
+  ): Promise<UserDocumentItem> {
+    if (this.isMockMode()) {
+      try {
+        return await this.mockService.uploadDocument(fileName, content);
+      } catch (err) {
+        throw new ApiClientError(
+          err instanceof Error ? err.message : 'Không thể tải tài liệu lên.',
+          'HTTP_ERROR',
+          400,
+          'INVALID_FILE_TYPE',
+          false
+        );
+      }
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents`;
+    const boundary = `----AIMentorBoundary${Date.now().toString(16)}`;
+    const body = this.buildMultipartBody(boundary, fileName, content);
+    const headers = this.buildHeaders(false);
+    headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
+
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: new Uint8Array(body),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new ApiClientError(
+        'Phản hồi tải tài liệu không đúng định dạng.',
+        'INVALID_RESPONSE',
+        response.status
+      );
+    }
+    return this.normalizeDocumentItem(parsed as Record<string, unknown>);
+  }
+
+  public async deleteDocument(
+    documentId: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (this.isMockMode()) {
+      await this.mockService.deleteDocument(documentId);
+      return;
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents/${encodeURIComponent(documentId)}`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'DELETE',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+  }
+
+  private buildMultipartBody(
+    boundary: string,
+    fileName: string,
+    content: Uint8Array
+  ): Buffer {
+    const cleanName = fileName.replace(/[\r\n"]/g, '_');
+    const ext = cleanName.split('.').pop()?.toLowerCase() ?? '';
+    const mimeByExt: Record<string, string> = {
+      pdf: 'application/pdf',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      md: 'text/markdown',
+      txt: 'text/plain',
+    };
+    const mime = mimeByExt[ext] ?? 'application/octet-stream';
+    const header = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${cleanName}"\r\n` +
+        `Content-Type: ${mime}\r\n\r\n`,
+      'utf8'
+    );
+    const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    return Buffer.concat([header, Buffer.from(content), footer]);
+  }
+
+  private normalizeDocumentItem(item: Record<string, unknown>): UserDocumentItem {
+    const rawType = String(item.file_type ?? 'txt').toLowerCase();
+    const fileType: UserDocumentItem['file_type'] =
+      rawType === 'pdf' || rawType === 'docx' || rawType === 'md' ? rawType : 'txt';
+    const rawStatus = String(item.status ?? 'PROCESSING').toUpperCase();
+    const status: UserDocumentItem['status'] =
+      rawStatus === 'SUCCESS' || rawStatus === 'FAILED' ? rawStatus : 'PROCESSING';
+    return {
+      document_id: String(item.document_id ?? ''),
+      scope: item.scope === 'GLOBAL' ? 'GLOBAL' : 'USER',
+      user_id: typeof item.user_id === 'string' ? item.user_id : null,
+      file_name: String(item.file_name ?? 'document'),
+      file_type: fileType,
+      file_size_bytes: Number(item.file_size_bytes ?? 0),
+      status,
+      chunk_count: Number(item.chunk_count ?? 0),
+      error_message: typeof item.error_message === 'string' ? item.error_message : null,
+      created_at: String(item.created_at ?? ''),
+      updated_at: String(item.updated_at ?? ''),
+    };
+  }
+
+  private buildHeaders(includeJsonContentType: boolean = true): Record<string, string> {
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
       Accept: 'application/json',
     };
+    if (includeJsonContentType) {
+      headers['Content-Type'] = 'application/json';
+    }
     const clientId = this.getClientIdFn?.() ?? this.getConfig().clientId;
     if (clientId && clientId.trim().length > 0) {
       headers['X-Client-Id'] = clientId.trim();
@@ -606,6 +800,21 @@ export class MentorApiClient {
       );
     }
 
+    if (
+      status === 400 &&
+      (serverCode === 'USER_DOCS_REQUIRED' ||
+        serverCode === 'USER_DOCS_NOT_READY' ||
+        serverCode === 'USER_DOC_INVALID')
+    ) {
+      return new ApiClientError(
+        serverMessage || 'Cần tải lên và chọn tài liệu cá nhân RAG hợp lệ trước khi phân tích.',
+        serverCode,
+        400,
+        serverCode,
+        false
+      );
+    }
+
     const statusHints: Record<number, string> = {
       400: 'Yêu cầu không hợp lệ (HTTP 400)',
       401: 'Xác thực Client thất bại (HTTP 401 — kiểm tra X-Client-Id)',
@@ -717,6 +926,10 @@ export class MentorApiClient {
       answer: raw.answer,
       suggested_code: suggestedCode,
       references: this.normalizeReferences(raw.references),
+      analysis_mode: raw.analysis_mode === 'BUSINESS_DOCS' ? 'BUSINESS_DOCS' : 'STANDARD',
+      used_user_docs: Array.isArray(raw.used_user_docs)
+        ? raw.used_user_docs.map((item) => String(item))
+        : [],
       error: raw.error ?? null,
     };
   }

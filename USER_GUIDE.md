@@ -147,18 +147,21 @@ Người học có thể chọn cấp độ ở 3 nút dưới đáy khung chat 
 
 ---
 
-### Tính năng 11: Quản lý tài liệu RAG cá nhân & toàn cục (Backend REST API — Module 2)
-Ngoài kho tri thức mặc định cho 4 ngôn ngữ trong `moudle-3/knowledge/seed/`, Backend Module 2 cung cấp REST API (có thể gọi qua Postman hoặc `curl`) để nạp thêm tài liệu `.pdf` / `.docx` (tối đa **10 MB**):
-- **Tài liệu cá nhân (`USER` scope — gắn theo `X-Client-Id`)**:
-  - `POST /api/v1/documents` (`multipart/form-data`, field `file`, header `X-Client-Id`)
-  - `GET /api/v1/documents` (header `X-Client-Id`)
-  - `DELETE /api/v1/documents/{document_id}` (header `X-Client-Id`, trả `403 FORBIDDEN` nếu xóa nhầm của người khác)
-- **Tài liệu tri thức chung (`GLOBAL` scope — yêu cầu header `X-Admin-Key`)**:
-  - `GET /api/v1/admin/knowledge`
-  - `POST /api/v1/admin/knowledge`
-  - `PUT /api/v1/admin/knowledge/{document_id}`
-  - `DELETE /api/v1/admin/knowledge/{document_id}`
-  - `POST /api/v1/admin/knowledge/sync`
+### Tính năng 11: Tự động bắt lỗi Terminal qua VS Code Shell Integration (`FR-CL-05`)
+- **Mô tả**: Khi chạy lệnh trong Terminal tích hợp của VS Code bị lỗi (`exit code != 0`), Extension tự thu thập đầu ra lỗi, lọc mã màu ANSI và ẩn secret/API key (`[REDACTED]`), sau đó hiện thanh thông báo ngay trên ô chat (`Terminal lỗi (exit X): ...`).
+- **Cách dùng**: Bấm nút **`Đính kèm log`** (hoặc **`×`** để bỏ qua) trước khi nhấn `Send` — không cần tự copy-paste từ Terminal.
+
+---
+
+### Tính năng 12: Upload Tài liệu Cá nhân RAG & Bắt lỗi Business Logic (Kiểm tra trước ở Backend)
+- **Mô tả**: Bấm nút **`Tài liệu`** ở góc trên Sidebar để mở trình quản lý tài liệu cá nhân (`.pdf`, `.docx`, `.md`, `.txt`, tối đa 10 MB) gắn theo `X-Client-Id` của riêng bạn, dùng để kiểm tra lỗi nghiệp vụ (**Business Rules / Specs**) song song với debug kỹ thuật thông thường.
+- **Ba chế độ phân tích**:
+  1. **`Code thường` (`STANDARD`)**: Chỉ kiểm tra code/AST/log thông thường, không truy vấn tài liệu cá nhân.
+  2. **`Theo Tài liệu` (`BUSINESS_DOCS`)**: Bắt buộc đối chiếu code với các tài liệu cá nhân đang tích chọn; Backend kiểm tra trước trạng thái tài liệu trong CSDL — **nếu chưa tải tài liệu hợp lệ sẽ chặn ngay với `400 USER_DOCS_REQUIRED` để không tốn 1 token AI nào**.
+  3. **`Tự động` (`AUTO`)**: Nếu đã tích chọn tài liệu hoặc câu hỏi nhắc đến quy định/nghiệp vụ/tài liệu, Backend tự chuyển `BUSINESS_DOCS`; ngược lại giữ `STANDARD`.
+- **REST API quản lý tài liệu (Module 2)**:
+  - `POST /api/v1/documents` (`multipart/form-data`, `.pdf`/`.docx`/`.md`/`.txt`), `GET /api/v1/documents`, `DELETE /api/v1/documents/{document_id}` (theo `X-Client-Id`).
+  - Admin `GLOBAL` scope (header `X-Admin-Key`): `GET/POST/PUT/DELETE /api/v1/admin/knowledge`, `POST /api/v1/admin/knowledge/sync`.
 
 ---
 

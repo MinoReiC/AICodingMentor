@@ -95,8 +95,16 @@ def extract_document_text(file_name: str, content: bytes) -> list[dict[str, Any]
                 if cells:
                     sections.append(" | ".join(cells))
         pages = [{"page": 1, "text": "\n".join(sections)}]
+    elif extension in {".txt", ".md"}:
+        if b"\x00" in content[:4096]:
+            raise ValueError("Không thể đọc nội dung tệp văn bản chứa ký tự nhị phân.")
+        try:
+            text_content = content.decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            text_content = content.decode("utf-8", errors="replace").strip()
+        pages = [{"page": 1, "text": text_content}]
     else:
-        raise ValueError("Chỉ chấp nhận tệp định dạng .pdf hoặc .docx.")
+        raise ValueError("Chỉ chấp nhận tệp định dạng .pdf, .docx, .md hoặc .txt.")
 
     if not any(page["text"] for page in pages):
         raise ValueError("Không trích xuất được văn bản từ tài liệu.")
@@ -308,6 +316,7 @@ class RagService:
         metadata: dict[str, Any],
         query_tokens: set[str],
         normalized_language: str | None,
+        analysis_mode: str = "STANDARD",
     ) -> float:
         semantic = max(0.0, min(1.0, 1.0 - distance_value))
         haystack = f"{metadata.get('file_name', '')}\n{text}".lower()
@@ -323,13 +332,28 @@ class RagService:
             if chunk_lang == normalized_language:
                 lang_bonus = 0.16
             elif chunk_lang == "plaintext":
-                lang_bonus = 0.03
+                lang_bonus = 0.03 if analysis_mode != "BUSINESS_DOCS" else 0.06
             else:
                 lang_bonus = -0.14
 
-        scope_bonus = 0.03 if metadata.get("scope") == "USER" else 0.0
+        scope_bonus = 0.0
+        if metadata.get("scope") == "USER":
+            scope_bonus = 0.18 if analysis_mode == "BUSINESS_DOCS" else 0.03
         score = 0.68 * semantic + 0.32 * lexical + lang_bonus + scope_bonus
         return round(max(0.0, min(1.0, score)), 4)
+
+    @staticmethod
+    def _build_user_scope_filter(
+        user_id: str,
+        selected_document_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        doc_ids = [doc_id.strip() for doc_id in (selected_document_ids or []) if str(doc_id).strip()]
+        clauses: list[dict[str, Any]] = [{"scope": "USER"}, {"user_id": user_id}]
+        if len(doc_ids) == 1:
+            clauses.append({"document_id": doc_ids[0]})
+        elif len(doc_ids) > 1:
+            clauses.append({"document_id": {"$in": doc_ids}})
+        return {"$and": clauses}
 
     def search(
         self,
@@ -339,6 +363,8 @@ class RagService:
         use_user_docs: bool,
         top_k: int,
         language: str | None = None,
+        selected_document_ids: list[str] | None = None,
+        analysis_mode: str = "STANDARD",
     ) -> list[dict[str, Any]]:
         if not self._ready or self._collection is None:
             raise RagUnavailableError("Kho tri thức cục bộ chưa sẵn sàng.")
@@ -350,12 +376,15 @@ class RagService:
         query_tokens = self._query_tokens(query)
         candidate_k = min(max(top_k * 3, 12), count)
         candidates: dict[str, dict[str, Any]] = {}
-        scopes = [{"scope": "GLOBAL"}]
+        scopes: list[tuple[str, dict[str, Any]]] = [("GLOBAL", {"scope": "GLOBAL"})]
         if use_user_docs and user_id and user_id.strip():
-            scopes.append({"$and": [{"scope": "USER"}, {"user_id": user_id.strip()}]})
+            scopes.insert(
+                0,
+                ("USER", self._build_user_scope_filter(user_id.strip(), selected_document_ids)),
+            )
 
         embedding = self._encode([query[:4000]])[0]
-        for scope_filter in scopes:
+        for scope_name, scope_filter in scopes:
             results = self._collection.query(
                 query_embeddings=[embedding],
                 n_results=candidate_k,
@@ -366,9 +395,10 @@ class RagService:
             documents = results.get("documents", [[]])[0]
             metadatas = results.get("metadatas", [[]])[0]
             distances = results.get("distances", [[]])[0]
+            max_distance = 1.25 if (scope_name == "USER" and analysis_mode == "BUSINESS_DOCS") else 0.9
             for chunk_id, text, metadata, distance in zip(ids, documents, metadatas, distances, strict=True):
                 distance_value = float(distance)
-                if not text or not metadata or distance_value > 0.9:
+                if not text or not metadata or distance_value > max_distance:
                     continue
                 relevance = self._rerank_score(
                     distance_value=distance_value,
@@ -376,9 +406,11 @@ class RagService:
                     metadata=metadata,
                     query_tokens=query_tokens,
                     normalized_language=normalized_language,
+                    analysis_mode=analysis_mode,
                 )
-                if distance_value > 0.8 and relevance < 0.32:
-                    continue
+                if not (scope_name == "USER" and analysis_mode == "BUSINESS_DOCS"):
+                    if distance_value > 0.8 and relevance < 0.32:
+                        continue
                 dedupe_key = self._dedupe_key(text, metadata)
                 candidate = {
                     "chunk_id": chunk_id,
@@ -391,11 +423,18 @@ class RagService:
                 if existing is None or candidate["relevance"] > existing["relevance"]:
                     candidates[dedupe_key] = candidate
 
+        limit = max(1, top_k)
         ranked = sorted(
             candidates.values(),
             key=lambda match: (-match["relevance"], match["distance"]),
         )
-        return ranked[: max(1, top_k)]
+        if analysis_mode == "BUSINESS_DOCS":
+            user_ranked = [m for m in ranked if m["metadata"].get("scope") == "USER"]
+            global_ranked = [m for m in ranked if m["metadata"].get("scope") != "USER"]
+            reserved_user = user_ranked[: max(1, min(len(user_ranked), max(2, limit - 1)))]
+            remaining = [m for m in global_ranked if m not in reserved_user]
+            return (reserved_user + remaining)[:limit]
+        return ranked[:limit]
 
 
 rag_service = RagService()

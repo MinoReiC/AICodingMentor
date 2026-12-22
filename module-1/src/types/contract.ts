@@ -3,6 +3,9 @@ export type PedagogicalLevel =
   | 'DETAILED_EXPLANATION'
   | 'SOLUTION';
 
+export type AnalysisMode = 'AUTO' | 'STANDARD' | 'BUSINESS_DOCS';
+export type ResolvedAnalysisMode = 'STANDARD' | 'BUSINESS_DOCS';
+
 export type ScopeMode = 'SELECTION' | 'ACTIVE_FILE';
 
 export type DiagnosticSeverityLabel =
@@ -41,6 +44,9 @@ export interface AnalyzeDebugRequest {
   diagnostics: DiagnosticItem[];
   terminal_log: string | null;
   file_context: FileContext;
+  use_user_docs?: boolean;
+  analysis_mode?: AnalysisMode;
+  selected_document_ids?: string[];
 }
 
 export interface ReferenceItem {
@@ -62,7 +68,37 @@ export interface DebugAnalyzeResponse {
   answer: string;
   suggested_code: string | null;
   references: ReferenceItem[];
+  analysis_mode?: ResolvedAnalysisMode;
+  used_user_docs?: string[];
   error: ApiErrorPayload | string | null;
+}
+
+export interface UserDocumentItem {
+  document_id: string;
+  scope: 'USER' | 'GLOBAL';
+  user_id: string | null;
+  file_name: string;
+  file_type: 'pdf' | 'docx' | 'txt' | 'md';
+  file_size_bytes: number;
+  status: 'PROCESSING' | 'SUCCESS' | 'FAILED';
+  chunk_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DocumentListResponse {
+  user_id?: string;
+  documents: UserDocumentItem[];
+}
+
+export interface CapturedTerminalError {
+  commandLine: string;
+  exitCode: number | undefined;
+  terminalName: string;
+  sanitizedLog: string;
+  lineCount: number;
+  capturedAt: string;
 }
 
 export type AnalyzeDebugResponse = DebugAnalyzeResponse;
@@ -78,7 +114,7 @@ export interface ContextPreview {
   line_count: number;
 }
 
-export type HealthLevel = 'mock' | 'healthy' | 'degraded' | 'unhealthy';
+export type HealthLevel = 'mock' | 'checking' | 'healthy' | 'degraded' | 'unhealthy';
 
 export interface BackendHealthStatus {
   mode: 'mock' | 'backend';

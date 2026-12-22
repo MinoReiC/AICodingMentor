@@ -4,13 +4,12 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 
-from app.ai import AIServiceError, configured_ollama
+from app.ai import AIServiceError, check_llm_health
 from app.diagnosis import diagnose
 from app.rag import RagUnavailableError, rag_service
 from app.routers import rag
@@ -50,24 +49,17 @@ LANGUAGE_ALIASES = {"py": "python", "c": "cpp", "c++": "cpp", "js": "javascript"
 async def health():
     rag_status = rag_service.status
     try:
-        base_url, model_name = configured_ollama()
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            response = await client.get(f"{base_url}/api/tags")
-        response.raise_for_status()
-        tag_body = response.json()
-        model_tags = tag_body.get("models", []) if isinstance(tag_body, dict) else []
-        model_ready = any(
-            item.get("name") == model_name or item.get("model") == model_name
-            for item in model_tags
-        )
-        ollama_status = "up" if model_ready else "model_missing"
-    except (AIServiceError, httpx.HTTPError, ValueError, TypeError):
-        ollama_status = "unavailable"
-    status = "ok" if ollama_status == "up" and rag_status == "ready" else "degraded"
+        llm_provider, llm_model, llm_status = await check_llm_health()
+    except AIServiceError:
+        llm_provider, llm_model, llm_status = "unknown", "", "unavailable"
+    status = "ok" if llm_status == "up" and rag_status == "ready" else "degraded"
     return {
         "status": status,
         "service": "module3-ai-rag-engine",
-        "ollama_status": ollama_status,
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
+        "llm_status": llm_status,
+        "ollama_status": llm_status,
         "rag_status": rag_status,
     }
 

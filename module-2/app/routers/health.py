@@ -26,7 +26,8 @@ async def health_check() -> JSONResponse:
                 ai_status = response_body if isinstance(response_body, dict) else {}
                 ai_component = (
                     "up"
-                    if ai_status.get("status") == "ok" and ai_status.get("ollama_status") == "up"
+                    if ai_status.get("status") == "ok"
+                    and (ai_status.get("llm_status") or ai_status.get("ollama_status")) == "up"
                     else "down"
                 )
             else:

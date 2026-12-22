@@ -1,5 +1,6 @@
 /.venv/
 /.tools/
+/.env
 /output/
 __pycache__/
 module-2/.venv/

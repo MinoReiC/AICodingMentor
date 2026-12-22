@@ -8,14 +8,19 @@ import {
 import { ContextCollector } from '../services/contextCollector';
 import { SuggestedCodeContentProvider } from '../services/diffProvider';
 import { sanitizeTerminalLog, splitMessageAndTerminalLog } from '../services/sanitizer';
+import { TerminalCaptureService } from '../services/terminalCapture';
 import {
+  AnalysisMode,
   AnalyzeDebugRequest,
   BackendHealthStatus,
+  CapturedTerminalError,
   ContextPreview,
   FileContext,
   PedagogicalLevel,
   ReferenceItem,
+  ResolvedAnalysisMode,
   SessionSummary,
+  UserDocumentItem,
 } from '../types/contract';
 
 interface UserChatMessage {
@@ -35,6 +40,8 @@ interface AssistantChatMessage {
   answer: string;
   suggestedCode: string | null;
   references: ReferenceItem[];
+  analysisMode?: ResolvedAnalysisMode;
+  usedUserDocs?: string[];
   fileContext?: FileContext | null;
   timestamp: string;
 }
@@ -44,6 +51,7 @@ interface ErrorChatMessage {
   role: 'error';
   text: string;
   retryable?: boolean;
+  openDocsAction?: boolean;
   timestamp: string;
 }
 
@@ -65,6 +73,8 @@ interface PendingRetryPayload {
   selectedLevel: PedagogicalLevel;
   rawTerminalLog: string | null;
   includeTerminal: boolean;
+  analysisMode: AnalysisMode;
+  selectedDocumentIds: string[];
 }
 
 interface ContextSnapshot {
@@ -76,6 +86,8 @@ interface ContextSnapshot {
   selectionRange: vscode.Range | null;
   rawTerminalLog: string | null;
   includeTerminal: boolean;
+  analysisMode: AnalysisMode;
+  selectedDocumentIds: string[];
 }
 
 export interface SidebarRuntimeSettings {
@@ -106,6 +118,7 @@ type WebviewIncomingMessage =
   | { command?: 'setIncludeTerminal'; type?: 'setIncludeTerminal'; includeTerminal: boolean }
   | { command?: 'newSession'; type?: 'newSession' }
   | { command?: 'checkHealth'; type?: 'checkHealth' }
+  | { command?: 'switchToBackend'; type?: 'switchToBackend' }
   | { command?: 'copyText'; type?: 'copyText'; text: string }
   | {
       command?: 'applySuggestedCode';
@@ -116,7 +129,14 @@ type WebviewIncomingMessage =
     }
   | { command?: 'listSessions'; type?: 'listSessions'; limit?: number; offset?: number }
   | { command?: 'loadSession'; type?: 'loadSession'; sessionId: string }
-  | { command?: 'deleteSession'; type?: 'deleteSession'; sessionId: string };
+  | { command?: 'deleteSession'; type?: 'deleteSession'; sessionId: string }
+  | { command?: 'setAnalysisMode'; type?: 'setAnalysisMode'; analysisMode: AnalysisMode }
+  | { command?: 'listDocuments'; type?: 'listDocuments' }
+  | { command?: 'uploadDocument'; type?: 'uploadDocument' }
+  | { command?: 'toggleDocumentSelection'; type?: 'toggleDocumentSelection'; documentId: string }
+  | { command?: 'deleteDocument'; type?: 'deleteDocument'; documentId: string }
+  | { command?: 'toggleAttachCapturedTerminal'; type?: 'toggleAttachCapturedTerminal'; attach?: boolean }
+  | { command?: 'dismissCapturedTerminal'; type?: 'dismissCapturedTerminal' };
 
 /**
  * Manages the AI Coding Mentor Webview Sidebar, in-memory session state,
@@ -133,11 +153,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   private loadingPhase = '';
   private selectedLevel: PedagogicalLevel = 'BASIC_HINT';
   private includeTerminal: boolean;
-  private healthStatus: BackendHealthStatus = {
-    mode: 'mock',
-    status: 'mock',
-    online: true,
-  };
+  private healthStatus: BackendHealthStatus;
   private activeAbortController: AbortController | null = null;
   private lastFailedRequest: PendingRetryPayload | null = null;
   private lastContextSnapshot: ContextSnapshot | null = null;
@@ -147,6 +163,13 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   private historyLoading = false;
   private historyError: string | null = null;
 
+  private analysisMode: AnalysisMode = 'AUTO';
+  private userDocs: UserDocumentItem[] = [];
+  private selectedDocumentIds = new Set<string>();
+  private docsLoading = false;
+  private docsError: string | null = null;
+  private attachCapturedTerminal: boolean;
+
   constructor(
     private readonly contextCollector: ContextCollector,
     private readonly apiClient: MentorApiClient,
@@ -155,11 +178,43 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       includeTerminalByDefault: false,
       autoCollectDiagnostics: true,
     }),
-    private readonly onRequestSwitchToBackend?: () => Promise<void>
+    private readonly onRequestSwitchToBackend?: () => Promise<void>,
+    private readonly terminalCapture?: TerminalCaptureService
   ) {
-    this.includeTerminal = Boolean(
+    const initialInclude = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
     );
+    this.includeTerminal = initialInclude;
+    this.attachCapturedTerminal = initialInclude;
+    this.healthStatus = this.apiClient.isMockMode()
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'checking', online: false };
+  }
+
+  private async switchMockToBackend(): Promise<void> {
+    if (this.onRequestSwitchToBackend) {
+      await this.onRequestSwitchToBackend();
+    }
+    this.healthStatus = this.apiClient.isMockMode()
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'checking', online: false };
+    this.syncFullState();
+    await this.refreshHealth();
+    if (!this.apiClient.isMockMode()) {
+      void this.handleListDocuments(true);
+      return;
+    }
+    void vscode.window.showWarningMessage(
+      'Vẫn còn cấu hình aiCodingMentor.useMockMode = true trong Settings. Hãy tắt thủ công trong Settings.',
+      'Mở Settings'
+    ).then((picked) => {
+      if (picked === 'Mở Settings') {
+        void vscode.commands.executeCommand(
+          'workbench.action.openSettings',
+          'aiCodingMentor.useMockMode'
+        );
+      }
+    });
   }
 
   public resolveWebviewView(
@@ -185,6 +240,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     });
 
     webviewView.webview.html = this.getHtmlForWebview(webviewView.webview);
+    void this.refreshHealth();
   }
 
   public async resetSession(): Promise<void> {
@@ -216,9 +272,47 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   public syncConfigurationChanges(): void {
     const { includeTerminalByDefault } = this.getRuntimeSettings();
     this.includeTerminal = Boolean(includeTerminalByDefault);
+    this.attachCapturedTerminal = Boolean(includeTerminalByDefault);
+    this.healthStatus = this.apiClient.isMockMode()
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'checking', online: false };
     this.refreshContextPreview();
     this.syncFullState();
     void this.refreshHealth();
+  }
+
+  public refreshTerminalCapture(): void {
+    const captured = this.terminalCapture?.getLatestError() ?? null;
+    if (captured) {
+      this.attachCapturedTerminal = true;
+    }
+    if (!this.view) {
+      return;
+    }
+    void this.view.webview.postMessage({
+      type: 'terminalCaptureUpdate',
+      terminalCapture: this.buildCapturedTerminalSummary(captured),
+      attachCapturedTerminal: this.attachCapturedTerminal,
+    });
+  }
+
+  private buildCapturedTerminalSummary(
+    captured: CapturedTerminalError | null
+  ): {
+    commandLine: string;
+    exitCode: number | undefined;
+    lineCount: number;
+    capturedAt: string;
+  } | null {
+    if (!captured) {
+      return null;
+    }
+    return {
+      commandLine: captured.commandLine,
+      exitCode: captured.exitCode,
+      lineCount: captured.lineCount,
+      capturedAt: captured.capturedAt,
+    };
   }
 
   public async refreshHealth(): Promise<void> {
@@ -249,6 +343,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         case 'ready':
           this.syncFullState();
           await this.refreshHealth();
+          void this.handleListDocuments(true);
           break;
 
         case 'newSession':
@@ -256,14 +351,20 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           break;
 
         case 'checkHealth':
-          if (this.apiClient.isMockMode()) {
+          if (this.apiClient.isMockMode() || this.healthStatus.mode === 'mock') {
             const choice = await vscode.window.showInformationMessage(
-              'Đang chạy Mock Mode (giả lập, không gọi Backend). Bạn có muốn tắt Mock Mode để kết nối Backend thật?',
+              'Đang chạy Mock Mode (giả lập cục bộ, không gọi Backend).',
+              {
+                modal: true,
+                detail:
+                  'Chọn "Kết nối Backend thật" để tắt Mock Mode ở cả User Settings & Workspace Settings và kết nối tới Backend.',
+              },
               'Kết nối Backend thật',
               'Mở Settings'
             );
-            if (choice === 'Kết nối Backend thật' && this.onRequestSwitchToBackend) {
-              await this.onRequestSwitchToBackend();
+            if (choice === 'Kết nối Backend thật') {
+              await this.switchMockToBackend();
+              break;
             } else if (choice === 'Mở Settings') {
               void vscode.commands.executeCommand(
                 'workbench.action.openSettings',
@@ -272,6 +373,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             }
           }
           await this.refreshHealth();
+          break;
+
+        case 'switchToBackend':
+          await this.switchMockToBackend();
           break;
 
         case 'copyText':
@@ -294,6 +399,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         case 'retryLast':
           if (this.lastFailedRequest && !this.isLoading) {
             const retryPayload = this.lastFailedRequest;
+            this.analysisMode = retryPayload.analysisMode;
+            this.selectedDocumentIds = new Set(retryPayload.selectedDocumentIds);
             await this.handleSendMessage(
               retryPayload.message,
               retryPayload.selectedLevel,
@@ -356,6 +463,58 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           if ('sessionId' in msg && typeof msg.sessionId === 'string') {
             await this.handleDeleteSession(msg.sessionId);
           }
+          break;
+
+        case 'setAnalysisMode':
+          if (
+            'analysisMode' in msg &&
+            (msg.analysisMode === 'AUTO' ||
+              msg.analysisMode === 'STANDARD' ||
+              msg.analysisMode === 'BUSINESS_DOCS')
+          ) {
+            this.analysisMode = msg.analysisMode;
+            this.syncFullState();
+          }
+          break;
+
+        case 'listDocuments':
+          await this.handleListDocuments(false);
+          break;
+
+        case 'uploadDocument':
+          await this.handleUploadDocument();
+          break;
+
+        case 'toggleDocumentSelection':
+          if ('documentId' in msg && typeof msg.documentId === 'string') {
+            if (this.selectedDocumentIds.has(msg.documentId)) {
+              this.selectedDocumentIds.delete(msg.documentId);
+            } else {
+              this.selectedDocumentIds.add(msg.documentId);
+            }
+            this.postDocsUpdate();
+            this.syncFullState();
+          }
+          break;
+
+        case 'deleteDocument':
+          if ('documentId' in msg && typeof msg.documentId === 'string') {
+            await this.handleDeleteDocument(msg.documentId);
+          }
+          break;
+
+        case 'toggleAttachCapturedTerminal':
+          this.attachCapturedTerminal =
+            'attach' in msg && typeof msg.attach === 'boolean'
+              ? msg.attach
+              : !this.attachCapturedTerminal;
+          this.syncFullState();
+          break;
+
+        case 'dismissCapturedTerminal':
+          this.attachCapturedTerminal = false;
+          this.terminalCapture?.clear();
+          this.syncFullState();
           break;
       }
     } catch (error) {
@@ -442,7 +601,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           }
         : splitMessageAndTerminalLog(trimmed);
     const effectiveApiMessage = extracted.message || trimmed;
-    const sanitizedTerminalLog = extracted.terminalLog;
+    const capturedError = this.terminalCapture?.getLatestError() ?? null;
+    const sanitizedTerminalLog =
+      extracted.terminalLog ??
+      (this.attachCapturedTerminal && capturedError ? capturedError.sanitizedLog : null);
     const effectiveRawLog = rawTerminalLog ?? sanitizedTerminalLog;
     this.includeTerminal = Boolean(sanitizedTerminalLog);
 
@@ -494,6 +656,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    const selectedDocIds = Array.from(this.selectedDocumentIds);
     this.lastContextSnapshot = {
       userMessage: effectiveApiMessage,
       code,
@@ -503,6 +666,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       selectionRange: capturedSelectionRange,
       rawTerminalLog: effectiveRawLog,
       includeTerminal: Boolean(sanitizedTerminalLog),
+      analysisMode: this.analysisMode,
+      selectedDocumentIds: selectedDocIds,
     };
 
     await this.executeAnalyzeRequest({
@@ -516,6 +681,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       capturedSelectionRange,
       rawTerminalLog: effectiveRawLog,
       sanitizedTerminalLog,
+      analysisMode: this.analysisMode,
+      selectedDocumentIds: selectedDocIds,
       restoreTextOnOverflow: trimmed,
     });
   }
@@ -630,6 +797,12 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         : 'Tiếp tục từ gợi ý trước đó, hãy giải thích chi tiết nguyên nhân và cách tự kiểm tra cho vấn đề: ';
     const apiMessage = `${prefix}${baseQuestion}`.slice(0, 4000);
 
+    const escalatedAnalysisMode = this.analysisMode ?? snapshot?.analysisMode ?? 'AUTO';
+    const escalatedDocIds =
+      this.selectedDocumentIds.size > 0
+        ? Array.from(this.selectedDocumentIds)
+        : (snapshot?.selectedDocumentIds ?? []);
+
     this.lastContextSnapshot = {
       userMessage: baseQuestion,
       code,
@@ -639,6 +812,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       selectionRange: capturedSelectionRange,
       rawTerminalLog: effectiveRawLog,
       includeTerminal: this.includeTerminal,
+      analysisMode: escalatedAnalysisMode,
+      selectedDocumentIds: escalatedDocIds,
     };
 
     await this.executeAnalyzeRequest({
@@ -652,6 +827,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       capturedSelectionRange,
       rawTerminalLog: effectiveRawLog,
       sanitizedTerminalLog,
+      analysisMode: escalatedAnalysisMode,
+      selectedDocumentIds: escalatedDocIds,
       restoreTextOnOverflow: null,
     });
   }
@@ -667,6 +844,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     capturedSelectionRange: vscode.Range | null;
     rawTerminalLog: string | null;
     sanitizedTerminalLog: string | null;
+    analysisMode: AnalysisMode;
+    selectedDocumentIds: string[];
     restoreTextOnOverflow: string | null;
   }): Promise<void> {
     const {
@@ -680,6 +859,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       capturedSelectionRange,
       rawTerminalLog,
       sanitizedTerminalLog,
+      analysisMode,
+      selectedDocumentIds,
       restoreTextOnOverflow,
     } = params;
 
@@ -709,6 +890,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    const effectiveSelectedIds =
+      analysisMode === 'STANDARD' ? [] : selectedDocumentIds;
     const payload: AnalyzeDebugRequest = {
       request_id: randomUUID(),
       session_id: this.sessionId,
@@ -719,6 +902,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       terminal_log: sanitizedTerminalLog,
       file_context: fileContext,
+      use_user_docs: analysisMode !== 'STANDARD',
+      analysis_mode: analysisMode,
+      selected_document_ids: effectiveSelectedIds,
     };
 
     const payloadBytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
@@ -767,6 +953,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       selectedLevel: level,
       rawTerminalLog,
       includeTerminal: this.includeTerminal,
+      analysisMode,
+      selectedDocumentIds,
     };
 
     try {
@@ -791,6 +979,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         suggestedCode:
           resolvedLevel === 'SOLUTION' ? response.suggested_code : null,
         references: Array.isArray(response.references) ? response.references : [],
+        analysisMode: response.analysis_mode ?? 'STANDARD',
+        usedUserDocs: Array.isArray(response.used_user_docs) ? response.used_user_docs : [],
         fileContext,
         timestamp: this.formatTime(),
       };
@@ -819,12 +1009,18 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             : 'Đã xảy ra lỗi không xác định khi phân tích.';
 
         const retryable = isApiClientError(err) ? err.retryable : true;
+        const openDocsAction =
+          isApiClientError(err) &&
+          (err.code === 'USER_DOCS_REQUIRED' ||
+            err.code === 'USER_DOCS_NOT_READY' ||
+            err.code === 'USER_DOC_INVALID');
 
         this.messages.push({
           id: randomUUID(),
           role: 'error',
           text: errorText,
           retryable,
+          openDocsAction,
           timestamp: this.formatTime(),
         });
         await this.refreshHealth();
@@ -1092,6 +1288,122 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private async handleListDocuments(silent: boolean = false): Promise<void> {
+    if (!silent) {
+      this.docsLoading = true;
+      this.docsError = null;
+      this.postDocsUpdate();
+    }
+    try {
+      const res = await this.apiClient.listDocuments();
+      this.userDocs = Array.isArray(res.documents) ? res.documents : [];
+      const validReadyIds = new Set(
+        this.userDocs
+          .filter((doc) => doc.status === 'SUCCESS')
+          .map((doc) => doc.document_id)
+      );
+      this.selectedDocumentIds = new Set(
+        Array.from(this.selectedDocumentIds).filter((id) => validReadyIds.has(id))
+      );
+      this.docsLoading = false;
+      this.postDocsUpdate();
+      this.syncFullState();
+    } catch (err) {
+      this.docsLoading = false;
+      if (!silent) {
+        this.docsError =
+          err instanceof Error ? err.message : 'Không thể tải danh sách tài liệu RAG.';
+        this.postDocsUpdate();
+      }
+    }
+  }
+
+  private async handleUploadDocument(): Promise<void> {
+    this.docsError = null;
+    const picked = await vscode.window.showOpenDialog({
+      title: 'Chọn tài liệu nghiệp vụ / RAG cá nhân (.pdf, .docx, .md, .txt)',
+      canSelectMany: false,
+      filters: {
+        'Tài liệu RAG': ['pdf', 'docx', 'md', 'txt'],
+      },
+    });
+    if (!picked || picked.length === 0) {
+      return;
+    }
+
+    const fileUri = picked[0];
+    this.docsLoading = true;
+    this.postDocsUpdate();
+
+    try {
+      const rawBytes = await vscode.workspace.fs.readFile(fileUri);
+      if (rawBytes.byteLength === 0) {
+        throw new Error('Tệp được chọn bị rỗng.');
+      }
+      if (rawBytes.byteLength > 10 * 1024 * 1024) {
+        throw new Error('Dung lượng tệp vượt quá giới hạn 10 MB.');
+      }
+      const fileName =
+        fileUri.fsPath.split(/[\\/]/).pop() ||
+        fileUri.path.split('/').pop() ||
+        'document';
+      const uploaded = await this.apiClient.uploadDocument(fileName, rawBytes);
+      this.userDocs = [
+        uploaded,
+        ...this.userDocs.filter((d) => d.document_id !== uploaded.document_id),
+      ];
+      if (uploaded.status === 'SUCCESS') {
+        this.selectedDocumentIds.add(uploaded.document_id);
+        this.analysisMode = 'BUSINESS_DOCS';
+        void vscode.window.showInformationMessage(
+          `Đã nạp tài liệu "${uploaded.file_name}" (${uploaded.chunk_count} chunks) và bật chế độ Business Docs.`
+        );
+      } else {
+        this.docsError =
+          uploaded.error_message ||
+          `Xử lý tài liệu "${uploaded.file_name}" thất bại (${uploaded.status}).`;
+      }
+    } catch (err) {
+      this.docsError =
+        err instanceof Error ? err.message : 'Tải tài liệu RAG thất bại.';
+    } finally {
+      this.docsLoading = false;
+      this.postDocsUpdate();
+      this.syncFullState();
+    }
+  }
+
+  private async handleDeleteDocument(documentId: string): Promise<void> {
+    this.docsError = null;
+    try {
+      await this.apiClient.deleteDocument(documentId);
+      this.userDocs = this.userDocs.filter((d) => d.document_id !== documentId);
+      this.selectedDocumentIds.delete(documentId);
+      this.postDocsUpdate();
+      this.syncFullState();
+    } catch (err) {
+      this.docsError =
+        err instanceof Error ? err.message : 'Không thể xóa tài liệu RAG.';
+      this.postDocsUpdate();
+    }
+  }
+
+  private postDocsUpdate(): void {
+    if (!this.view) {
+      return;
+    }
+    void this.view.webview.postMessage({
+      type: 'docsUpdate',
+      docs: {
+        documents: this.userDocs,
+        selectedIds: Array.from(this.selectedDocumentIds),
+        analysisMode: this.analysisMode,
+        loading: this.docsLoading,
+        error: this.docsError,
+      },
+    });
+  }
+
   private normalizeLevel(raw: unknown): PedagogicalLevel {
     if (raw === 'DETAILED_EXPLANATION' || raw === 'Level 2') {
       return 'DETAILED_EXPLANATION';
@@ -1107,6 +1419,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       return;
     }
     const { autoCollectDiagnostics } = this.getRuntimeSettings();
+    const captured = this.terminalCapture?.getLatestError() ?? null;
     void this.view.webview.postMessage({
       type: 'stateSync',
       state: {
@@ -1116,6 +1429,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         loadingPhase: this.loadingPhase,
         selectedLevel: this.selectedLevel,
         includeTerminal: this.includeTerminal,
+        analysisMode: this.analysisMode,
+        selectedDocumentIds: Array.from(this.selectedDocumentIds),
+        readyDocsCount: this.userDocs.filter((d) => d.status === 'SUCCESS').length,
+        terminalCapture: this.buildCapturedTerminalSummary(captured),
+        attachCapturedTerminal: this.attachCapturedTerminal,
         health: this.healthStatus,
         context: this.contextCollector.getPreview({ autoCollectDiagnostics }),
       },
@@ -1145,6 +1463,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
 
   private getHtmlForWebview(webview: vscode.Webview): string {
     const nonce = randomBytes(16).toString('hex');
+    const isInitialMock = this.apiClient.isMockMode();
+    const initialBadgeClass = isInitialMock ? 'mock' : 'checking';
+    const initialBadgeText = isInitialMock ? 'MOCK MODE' : 'Đang kết nối...';
+    const initialHealthJson = JSON.stringify(this.healthStatus).replace(/</g, '\\u003c');
 
     return /* html */ `<!DOCTYPE html>
 <html lang="vi">
@@ -1236,6 +1558,29 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     .status-badge.mock {
       background-color: var(--vscode-badge-background);
       color: var(--vscode-badge-foreground);
+    }
+
+    .status-badge.checking {
+      background-color: rgba(128, 128, 128, 0.2);
+      color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+      border-color: rgba(128, 128, 128, 0.35);
+    }
+
+    .mock-notice-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 10px;
+      font-size: 11px;
+      border-bottom: 1px solid rgba(210, 153, 34, 0.45);
+      background-color: rgba(210, 153, 34, 0.12);
+      color: var(--vscode-foreground);
+      flex-shrink: 0;
+    }
+
+    .mock-notice-bar[hidden] {
+      display: none;
     }
 
     .status-badge.healthy {
@@ -1880,6 +2225,171 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       opacity: 0.55;
       cursor: not-allowed;
     }
+
+    /* Docs Panel & Mode / Terminal Strip */
+    .docs-mode-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+    }
+
+    .mode-btn {
+      padding: 4px 4px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+      background-color: var(--vscode-input-background);
+      color: var(--vscode-foreground);
+      font-size: 10.5px;
+      cursor: pointer;
+      text-align: center;
+    }
+
+    .mode-btn.active {
+      background-color: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+      border-color: var(--vscode-button-background);
+      font-weight: 600;
+    }
+
+    .docs-hint {
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      line-height: 1.35;
+    }
+
+    .doc-item {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      border-radius: var(--radius);
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
+      background-color: var(--vscode-editor-background);
+    }
+
+    .doc-item.selected {
+      border-color: var(--vscode-focusBorder, var(--vscode-button-background));
+    }
+
+    .doc-select-label {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
+      cursor: pointer;
+    }
+
+    .doc-status-badge {
+      display: inline-block;
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 3px;
+      margin-left: 4px;
+    }
+
+    .doc-status-badge.success {
+      background-color: rgba(63, 185, 80, 0.16);
+      color: var(--vscode-testing-iconPassed, #3fb950);
+    }
+
+    .doc-status-badge.failed {
+      background-color: rgba(248, 81, 73, 0.16);
+      color: var(--vscode-errorForeground, #f85149);
+    }
+
+    .doc-status-badge.processing {
+      background-color: rgba(210, 153, 34, 0.18);
+      color: var(--vscode-editorWarning-foreground, #cca700);
+    }
+
+    .composer-strip {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .mode-summary-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mode-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+      background-color: var(--vscode-textBlockQuote-background, rgba(128, 128, 128, 0.15));
+      color: var(--vscode-foreground);
+      cursor: pointer;
+    }
+
+    .mode-pill-btn.business {
+      border-color: var(--vscode-button-background);
+      color: var(--vscode-textLink-foreground, #3794ff);
+      font-weight: 600;
+    }
+
+    .terminal-capture-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      background-color: rgba(210, 153, 34, 0.1);
+    }
+
+    .terminal-capture-info {
+      min-width: 0;
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .terminal-capture-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .mini-toggle-btn {
+      padding: 1px 6px;
+      font-size: 10px;
+      border-radius: 3px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+      background: transparent;
+      color: var(--vscode-foreground);
+      cursor: pointer;
+    }
+
+    .mini-toggle-btn.active {
+      background-color: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+      border-color: var(--vscode-button-background);
+      font-weight: 600;
+    }
+
+    .used-docs-banner {
+      font-size: 10.5px;
+      color: var(--vscode-textLink-foreground, #3794ff);
+      padding: 3px 6px;
+      border-radius: 3px;
+      background-color: rgba(55, 148, 255, 0.08);
+      border-left: 2px solid var(--vscode-textLink-foreground, #3794ff);
+    }
   </style>
 </head>
 <body>
@@ -1889,14 +2399,17 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         <button
           id="statusBadge"
           type="button"
-          class="status-badge mock"
+          class="status-badge ${initialBadgeClass}"
           title="Nhấn để kiểm tra lại kết nối"
         >
           <span class="status-dot"></span>
-          <span id="statusText">MOCK MODE</span>
+          <span id="statusText">${initialBadgeText}</span>
         </button>
       </div>
       <div class="header-actions">
+        <button id="docsBtn" type="button" class="btn-secondary" title="Quản lý tài liệu cá nhân / Business Rules (RAG)">
+          Tài liệu
+        </button>
         <button id="historyBtn" type="button" class="btn-secondary" title="Xem lịch sử phiên hội thoại">
           Lịch sử
         </button>
@@ -1906,7 +2419,32 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       </div>
     </header>
 
+    <div id="mockNoticeBar" class="mock-notice-bar" ${isInitialMock ? '' : 'hidden'}>
+      <span>Đang chạy <strong>Mock Mode</strong> (chưa gọi Backend)</span>
+      <button id="switchBackendBtn" type="button" class="mini-toggle-btn active" data-action="switch-to-backend">
+        Kết nối Backend thật
+      </button>
+    </div>
+
     <section id="contextBar" class="context-bar" aria-live="polite"></section>
+
+    <section id="docsPanel" class="history-panel" hidden>
+      <div class="history-header">
+        <span class="history-title">Tài liệu cá nhân (Business RAG)</span>
+        <div class="header-actions">
+          <button id="docsUploadBtn" type="button" class="btn-secondary">+ Tải lên</button>
+          <button id="docsRefreshBtn" type="button" class="btn-secondary">Làm mới</button>
+          <button id="docsCloseBtn" type="button" class="btn-secondary">Đóng</button>
+        </div>
+      </div>
+      <div class="docs-mode-bar" role="group" aria-label="Chế độ phân tích tài liệu">
+        <button type="button" class="mode-btn active" data-mode="AUTO">Tự động</button>
+        <button type="button" class="mode-btn" data-mode="STANDARD">Code thường</button>
+        <button type="button" class="mode-btn" data-mode="BUSINESS_DOCS">Theo Tài liệu</button>
+      </div>
+      <div id="docsModeHint" class="docs-hint"></div>
+      <div id="docsContent" class="history-list"></div>
+    </section>
 
     <section id="historyPanel" class="history-panel" hidden>
       <div class="history-header">
@@ -1922,6 +2460,14 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     <main id="chatThread" class="chat-thread"></main>
 
     <footer class="composer">
+      <div class="composer-strip">
+        <div class="mode-summary-row">
+          <button id="modeSummaryBtn" type="button" class="mode-pill-btn" title="Nhấn để chọn chế độ phân tích & tài liệu Business">
+            Chế độ: Tự động
+          </button>
+        </div>
+        <div id="terminalCaptureBar" class="terminal-capture-bar" hidden></div>
+      </div>
       <div class="level-selector" role="group" aria-label="Cấp độ sư phạm">
         <button type="button" class="level-btn active" data-level="BASIC_HINT">
           Level 1<br />Gợi ý
@@ -1952,9 +2498,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
 
       const statusBadge = document.getElementById('statusBadge');
       const statusText = document.getElementById('statusText');
+      const mockNoticeBar = document.getElementById('mockNoticeBar');
+      const switchBackendBtn = document.getElementById('switchBackendBtn');
+      const docsBtn = document.getElementById('docsBtn');
       const historyBtn = document.getElementById('historyBtn');
       const newSessionBtn = document.getElementById('newSessionBtn');
       const contextBar = document.getElementById('contextBar');
+      const docsPanel = document.getElementById('docsPanel');
+      const docsContent = document.getElementById('docsContent');
+      const docsModeHint = document.getElementById('docsModeHint');
+      const docsUploadBtn = document.getElementById('docsUploadBtn');
+      const docsRefreshBtn = document.getElementById('docsRefreshBtn');
+      const docsCloseBtn = document.getElementById('docsCloseBtn');
+      const docsModeButtons = Array.from(document.querySelectorAll('.mode-btn'));
+      const modeSummaryBtn = document.getElementById('modeSummaryBtn');
+      const terminalCaptureBar = document.getElementById('terminalCaptureBar');
       const historyPanel = document.getElementById('historyPanel');
       const historyContent = document.getElementById('historyContent');
       const historyRefreshBtn = document.getElementById('historyRefreshBtn');
@@ -1984,8 +2542,22 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         loadingPhase: '',
         selectedLevel: 'BASIC_HINT',
         includeTerminal: false,
-        health: { mode: 'mock', status: 'mock', online: true },
+        analysisMode: 'AUTO',
+        selectedDocumentIds: [],
+        readyDocsCount: 0,
+        terminalCapture: null,
+        attachCapturedTerminal: false,
+        health: ${initialHealthJson},
         context: null
+      };
+
+      let docsOpen = false;
+      let docsState = {
+        documents: [],
+        selectedIds: [],
+        analysisMode: 'AUTO',
+        loading: false,
+        error: null
       };
 
       let historyOpen = false;
@@ -1994,6 +2566,12 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         loading: false,
         error: null,
         activeSessionId: null
+      };
+
+      const MODE_HINTS = {
+        AUTO: 'Tự động: Gửi code thường khi không chọn tài liệu; nếu đã tích chọn tài liệu bên dưới hoặc câu hỏi nhắc đến nghiệp vụ/tài liệu, Backend sẽ kiểm tra trước và bật Business Docs.',
+        STANDARD: 'Code thường: Chỉ kiểm tra cú pháp, runtime & lỗi kỹ thuật từ AST/Log (bỏ qua tài liệu cá nhân để tiết kiệm token).',
+        BUSINESS_DOCS: 'Theo Tài liệu (Business): Bắt buộc đối chiếu code với các tài liệu cá nhân đã chọn. Nếu chưa có tài liệu hợp lệ, Backend chặn ngay trước khi gọi AI.'
       };
 
       function escapeHtml(str) {
@@ -2116,13 +2694,27 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       }
 
       function renderHealth() {
-        const health = state.health || { mode: 'mock', status: 'mock', online: true };
-        statusBadge.classList.remove('mock', 'healthy', 'degraded', 'unhealthy');
+        const health = state.health || { mode: 'backend', status: 'checking', online: false };
+        statusBadge.classList.remove('mock', 'checking', 'healthy', 'degraded', 'unhealthy');
 
         if (health.mode === 'mock' || health.status === 'mock') {
           statusBadge.classList.add('mock');
           statusText.textContent = 'MOCK MODE';
           statusBadge.title = 'Đang chạy Mock Mode cục bộ (nhấn để chuyển sang Backend thật hoặc làm mới)';
+          if (mockNoticeBar) {
+            mockNoticeBar.hidden = false;
+          }
+          return;
+        }
+
+        if (mockNoticeBar) {
+          mockNoticeBar.hidden = true;
+        }
+
+        if (health.status === 'checking') {
+          statusBadge.classList.add('checking');
+          statusText.textContent = 'Đang kết nối...';
+          statusBadge.title = 'Đang kiểm tra kết nối tới Backend...';
           return;
         }
 
@@ -2181,10 +2773,124 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           '</div>';
       }
 
+      function renderDocsPanel() {
+        const currentMode = state.analysisMode || 'AUTO';
+        const selectedCount = Array.isArray(state.selectedDocumentIds) ? state.selectedDocumentIds.length : 0;
+        const readyCount = Number(state.readyDocsCount || 0);
+        const docsLabelCount = selectedCount > 0 ? selectedCount : readyCount;
+        docsBtn.textContent = docsLabelCount > 0 ? 'Tài liệu (' + docsLabelCount + ')' : 'Tài liệu';
+        docsBtn.classList.toggle('active-toggle', docsOpen);
+
+        docsPanel.hidden = !docsOpen;
+        historyPanel.hidden = docsOpen || !historyOpen;
+        chatThread.hidden = docsOpen || historyOpen;
+        historyBtn.classList.toggle('active-toggle', !docsOpen && historyOpen);
+
+        for (const btn of docsModeButtons) {
+          btn.classList.toggle('active', btn.getAttribute('data-mode') === currentMode);
+          btn.disabled = state.isLoading;
+        }
+        docsModeHint.textContent = MODE_HINTS[currentMode] || MODE_HINTS.AUTO;
+
+        if (!docsOpen) {
+          return;
+        }
+
+        if (docsState.loading) {
+          docsContent.innerHTML =
+            '<div class="loading-indicator"><div class="loading-left"><span class="spinner"></span><span>Đang đồng bộ tài liệu RAG...</span></div></div>';
+          return;
+        }
+
+        let html = '';
+        if (docsState.error) {
+          html +=
+            '<div class="msg error"><div class="msg-body">' +
+              escapeHtml(docsState.error) +
+            '</div></div>';
+        }
+
+        const documents = Array.isArray(docsState.documents) ? docsState.documents : [];
+        if (documents.length === 0) {
+          html +=
+            '<div class="empty-state">Chưa có tài liệu cá nhân nào. Nhấn <strong>+ Tải lên</strong> (.pdf, .docx, .md, .txt) để nạp quy tắc nghiệp vụ cho AI đối chiếu.</div>';
+          docsContent.innerHTML = html;
+          return;
+        }
+
+        const selectedSet = new Set(Array.isArray(state.selectedDocumentIds) ? state.selectedDocumentIds : []);
+        for (const doc of documents) {
+          const isReady = doc.status === 'SUCCESS';
+          const isChecked = isReady && selectedSet.has(doc.document_id);
+          const badgeClass = isReady ? 'success' : (doc.status === 'FAILED' ? 'failed' : 'processing');
+          const statusLabel = isReady
+            ? ('SUCCESS · ' + doc.chunk_count + ' chunks')
+            : (doc.status === 'FAILED' ? 'FAILED' : 'PROCESSING');
+          const sizeKb = Math.max(1, Math.round((doc.file_size_bytes || 0) / 1024));
+          html +=
+            '<div class="doc-item' + (isChecked ? ' selected' : '') + '">' +
+              '<label class="doc-select-label">' +
+                '<input type="checkbox" data-action="toggle-doc" data-doc-id="' + escapeHtml(doc.document_id) + '"' +
+                  (isChecked ? ' checked' : '') + (isReady ? '' : ' disabled') + ' />' +
+                '<div class="history-item-main">' +
+                  '<div class="history-item-title" title="' + escapeHtml(doc.file_name) + '">' +
+                    escapeHtml(doc.file_name) +
+                    '<span class="doc-status-badge ' + badgeClass + '">' + escapeHtml(statusLabel) + '</span>' +
+                  '</div>' +
+                  '<div class="history-item-meta">' +
+                    escapeHtml(String(doc.file_type || '').toUpperCase()) + ' · ' + sizeKb + ' KB' +
+                    (doc.error_message ? ' · ' + escapeHtml(doc.error_message) : '') +
+                  '</div>' +
+                '</div>' +
+              '</label>' +
+              '<button type="button" class="history-delete-btn" data-action="delete-doc" data-doc-id="' + escapeHtml(doc.document_id) + '">Xóa</button>' +
+            '</div>';
+        }
+        docsContent.innerHTML = html;
+      }
+
+      function renderComposerMeta() {
+        const mode = state.analysisMode || 'AUTO';
+        const selectedCount = Array.isArray(state.selectedDocumentIds) ? state.selectedDocumentIds.length : 0;
+        const readyCount = Number(state.readyDocsCount || 0);
+        modeSummaryBtn.classList.toggle('business', mode === 'BUSINESS_DOCS' || (mode === 'AUTO' && selectedCount > 0));
+        if (mode === 'STANDARD') {
+          modeSummaryBtn.textContent = 'Chế độ: Code thường';
+        } else if (mode === 'BUSINESS_DOCS') {
+          const count = selectedCount > 0 ? selectedCount : readyCount;
+          modeSummaryBtn.textContent = 'Chế độ: Business Docs (' + count + ' tài liệu)';
+        } else if (selectedCount > 0) {
+          modeSummaryBtn.textContent = 'Chế độ: Tự động → Business Docs (' + selectedCount + ' đã chọn)';
+        } else {
+          modeSummaryBtn.textContent = 'Chế độ: Tự động' + (readyCount > 0 ? ' (' + readyCount + ' tài liệu sẵn sàng)' : '');
+        }
+
+        const cap = state.terminalCapture;
+        if (!cap) {
+          terminalCaptureBar.hidden = true;
+          terminalCaptureBar.innerHTML = '';
+          return;
+        }
+        terminalCaptureBar.hidden = false;
+        const exitText = typeof cap.exitCode === 'number' ? 'exit ' + cap.exitCode : 'error';
+        terminalCaptureBar.innerHTML =
+          '<span class="terminal-capture-info" title="' + escapeHtml(cap.commandLine) + '">' +
+            'Terminal lỗi (' + escapeHtml(exitText) + '): <strong>' + escapeHtml(cap.commandLine) + '</strong> (' + cap.lineCount + ' dòng)' +
+          '</span>' +
+          '<div class="terminal-capture-actions">' +
+            '<button type="button" class="mini-toggle-btn' + (state.attachCapturedTerminal ? ' active' : '') + '" data-action="toggle-terminal-capture">' +
+              (state.attachCapturedTerminal ? '✓ Đang đính kèm' : 'Đính kèm log') +
+            '</button>' +
+            '<button type="button" class="mini-toggle-btn" data-action="dismiss-terminal-capture" title="Bỏ qua log Terminal này">×</button>' +
+          '</div>';
+      }
+
       function renderHistory() {
-        historyPanel.hidden = !historyOpen;
-        chatThread.hidden = historyOpen;
-        historyBtn.classList.toggle('active-toggle', historyOpen);
+        docsPanel.hidden = !docsOpen;
+        historyPanel.hidden = docsOpen || !historyOpen;
+        chatThread.hidden = docsOpen || historyOpen;
+        docsBtn.classList.toggle('active-toggle', docsOpen);
+        historyBtn.classList.toggle('active-toggle', !docsOpen && historyOpen);
 
         if (!historyOpen) {
           return;
@@ -2264,8 +2970,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                   '</div>' +
                 '</article>';
             } else if (msg.role === 'error') {
-              const retryHtml = msg.retryable
-                ? '<div class="msg-actions"><button type="button" class="retry-btn" data-action="retry-last">Thử lại</button></div>'
+              const actions = [];
+              if (msg.openDocsAction) {
+                actions.push('<button type="button" class="escalate-btn" data-action="open-docs-panel">Tải / Chọn tài liệu RAG</button>');
+              }
+              if (msg.retryable) {
+                actions.push('<button type="button" class="retry-btn" data-action="retry-last">Thử lại</button>');
+              }
+              const retryHtml = actions.length > 0
+                ? '<div class="msg-actions">' + actions.join('') + '</div>'
                 : '';
               html +=
                 '<article class="msg error">' +
@@ -2335,12 +3048,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                 }
               }
 
+              const usedDocs = Array.isArray(msg.usedUserDocs) ? msg.usedUserDocs : [];
+              const modeTag = msg.analysisMode === 'BUSINESS_DOCS'
+                ? '<span class="msg-level-tag">Business Docs</span>'
+                : '';
+              const docsBanner = usedDocs.length > 0
+                ? '<div class="used-docs-banner">Đã đối chiếu tài liệu cá nhân: ' + escapeHtml(usedDocs.join(', ')) + '</div>'
+                : '';
+
               html +=
                 '<article class="msg assistant">' +
                   '<div class="msg-header">' +
-                    '<span class="msg-role">Mentor</span>' +
+                    '<span class="msg-role">Mentor ' + modeTag + '</span>' +
                     '<span class="msg-level-tag">' + escapeHtml(LEVEL_LABELS[msg.level] || msg.level) + '</span>' +
                   '</div>' +
+                  docsBanner +
                   '<div class="msg-body">' + renderMarkdown(msg.answer) + '</div>' +
                   specialBlocks +
                 '</article>';
@@ -2375,11 +3097,13 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         sendBtn.disabled = state.isLoading;
         sendBtn.textContent = state.isLoading ? 'Đang gửi...' : 'Send';
         newSessionBtn.disabled = state.isLoading;
+        renderComposerMeta();
       }
 
       function renderAll() {
         renderHealth();
         renderContext();
+        renderDocsPanel();
         renderHistory();
         renderMessages();
         renderControls();
@@ -2411,9 +3135,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           if (!text) {
             return;
           }
-          if (historyOpen) {
+          if (historyOpen || docsOpen) {
             historyOpen = false;
+            docsOpen = false;
             renderHistory();
+            renderDocsPanel();
           }
 
           const previewCtx = state.context
@@ -2459,15 +3185,108 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       }
 
       statusBadge.addEventListener('click', function () {
+        if (!state.health || state.health.mode !== 'mock') {
+          statusText.textContent = 'Đang kiểm tra...';
+        }
         vscode.postMessage({ command: 'checkHealth' });
+      });
+
+      if (switchBackendBtn) {
+        switchBackendBtn.addEventListener('click', function () {
+          statusText.textContent = 'Đang kết nối...';
+          vscode.postMessage({ command: 'switchToBackend' });
+        });
+      }
+
+      docsBtn.addEventListener('click', function () {
+        docsOpen = !docsOpen;
+        if (docsOpen) {
+          historyOpen = false;
+          vscode.postMessage({ command: 'listDocuments' });
+        }
+        renderDocsPanel();
+      });
+
+      docsUploadBtn.addEventListener('click', function () {
+        vscode.postMessage({ command: 'uploadDocument' });
+      });
+
+      docsRefreshBtn.addEventListener('click', function () {
+        vscode.postMessage({ command: 'listDocuments' });
+      });
+
+      docsCloseBtn.addEventListener('click', function () {
+        docsOpen = false;
+        renderDocsPanel();
+      });
+
+      for (const mBtn of docsModeButtons) {
+        mBtn.addEventListener('click', function () {
+          const mode = mBtn.getAttribute('data-mode');
+          if (mode) {
+            state.analysisMode = mode;
+            renderDocsPanel();
+            renderControls();
+            vscode.postMessage({ command: 'setAnalysisMode', analysisMode: mode });
+          }
+        });
+      }
+
+      docsContent.addEventListener('change', function (e) {
+        const target = e.target;
+        if (!(target instanceof HTMLInputElement)) {
+          return;
+        }
+        if (target.getAttribute('data-action') === 'toggle-doc') {
+          const docId = target.getAttribute('data-doc-id');
+          if (docId) {
+            vscode.postMessage({ command: 'toggleDocumentSelection', documentId: docId });
+          }
+        }
+      });
+
+      docsContent.addEventListener('click', function (e) {
+        const target = e.target;
+        if (!(target instanceof HTMLElement)) {
+          return;
+        }
+        const delBtn = target.closest('[data-action="delete-doc"]');
+        if (delBtn) {
+          const docId = delBtn.getAttribute('data-doc-id');
+          if (docId) {
+            vscode.postMessage({ command: 'deleteDocument', documentId: docId });
+          }
+        }
+      });
+
+      modeSummaryBtn.addEventListener('click', function () {
+        docsOpen = true;
+        historyOpen = false;
+        renderDocsPanel();
+        vscode.postMessage({ command: 'listDocuments' });
+      });
+
+      terminalCaptureBar.addEventListener('click', function (e) {
+        const target = e.target;
+        if (!(target instanceof HTMLElement)) {
+          return;
+        }
+        if (target.closest('[data-action="toggle-terminal-capture"]')) {
+          vscode.postMessage({ command: 'toggleAttachCapturedTerminal' });
+          return;
+        }
+        if (target.closest('[data-action="dismiss-terminal-capture"]')) {
+          vscode.postMessage({ command: 'dismissCapturedTerminal' });
+        }
       });
 
       historyBtn.addEventListener('click', function () {
         historyOpen = !historyOpen;
-        renderHistory();
         if (historyOpen) {
+          docsOpen = false;
           vscode.postMessage({ command: 'listSessions', limit: 20, offset: 0 });
         }
+        renderHistory();
       });
 
       historyRefreshBtn.addEventListener('click', function () {
@@ -2504,6 +3323,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
 
       newSessionBtn.addEventListener('click', function () {
         historyOpen = false;
+        docsOpen = false;
         vscode.postMessage({ command: 'newSession' });
       });
 
@@ -2536,6 +3356,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         const cancelBtn = target.closest('[data-action="cancel-request"]');
         if (cancelBtn) {
           vscode.postMessage({ command: 'cancelRequest' });
+          return;
+        }
+
+        const openDocsBtn = target.closest('[data-action="open-docs-panel"]');
+        if (openDocsBtn) {
+          docsOpen = true;
+          historyOpen = false;
+          renderDocsPanel();
+          vscode.postMessage({ command: 'listDocuments' });
           return;
         }
 
@@ -2648,6 +3477,23 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           } else if (msg.type === 'historyUpdate') {
             historyState = msg.history || { sessions: [], loading: false, error: null };
             renderHistory();
+          } else if (msg.type === 'docsUpdate') {
+            docsState = msg.docs || { documents: [], selectedIds: [], analysisMode: state.analysisMode, loading: false, error: null };
+            if (Array.isArray(docsState.selectedIds)) {
+              state.selectedDocumentIds = docsState.selectedIds;
+            }
+            if (docsState.analysisMode) {
+              state.analysisMode = docsState.analysisMode;
+            }
+            if (Array.isArray(docsState.documents)) {
+              state.readyDocsCount = docsState.documents.filter(function (d) { return d && d.status === 'SUCCESS'; }).length;
+            }
+            renderDocsPanel();
+            renderControls();
+          } else if (msg.type === 'terminalCaptureUpdate') {
+            state.terminalCapture = msg.terminalCapture || null;
+            state.attachCapturedTerminal = Boolean(msg.attachCapturedTerminal);
+            renderControls();
           } else if (msg.type === 'closeHistory') {
             historyOpen = false;
             renderHistory();

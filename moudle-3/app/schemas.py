@@ -10,6 +10,7 @@ RequestId = Annotated[
 ]
 LineNumber = Annotated[int, Field(ge=1, strict=True)]
 HintLevel = Literal["Level 1", "Level 2", "Level 3"]
+AnalysisMode = Literal["STANDARD", "BUSINESS_DOCS"]
 ConfidenceLevel = Literal["LOW", "MEDIUM", "HIGH"]
 ValidationStatus = Literal["passed", "partial", "failed"]
 CheckStatus = Literal["passed", "failed", "skipped", "warning"]
@@ -34,6 +35,9 @@ class DiagnoseRequest(BaseModel):
     hint_level: HintLevel
     user_id: str | None = None
     use_user_docs: StrictBool = True
+    analysis_mode: AnalysisMode = "STANDARD"
+    selected_document_ids: list[str] = Field(default_factory=list)
+    user_doc_names: list[str] = Field(default_factory=list)
     message: Annotated[str, StringConstraints(strip_whitespace=True)]
     code_snippet: str | None = None
     relative_path: str | None = None

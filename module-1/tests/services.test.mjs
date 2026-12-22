@@ -574,6 +574,11 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
     makeElement('lvl2', { attrs: { 'data-level': 'DETAILED_EXPLANATION' } }),
     makeElement('lvl3', { attrs: { 'data-level': 'SOLUTION' } }),
   ];
+  const modeBtns = [
+    makeElement('mAuto', { attrs: { 'data-mode': 'AUTO' } }),
+    makeElement('mStd', { attrs: { 'data-mode': 'STANDARD' } }),
+    makeElement('mBiz', { attrs: { 'data-mode': 'BUSINESS_DOCS' } }),
+  ];
 
   const postedMessages = [];
   const windowListeners = {};
@@ -583,8 +588,8 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
       postMessage: (m) => postedMessages.push(JSON.parse(JSON.stringify(m))),
     }),
     document: {
-      getElementById: (id) => elements[id],
-      querySelectorAll: () => levelBtns,
+      getElementById: (id) => elements[id] || (elements[id] = makeElement(id)),
+      querySelectorAll: (selector) => (selector === '.mode-btn' ? modeBtns : levelBtns),
     },
     window: {
       addEventListener: (evt, fn) => {
@@ -593,12 +598,14 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
       },
     },
     HTMLElement: function () {},
+    HTMLInputElement: function () {},
     setTimeout,
     Date,
     Array,
     String,
     Number,
     Object,
+    Set,
     console,
   };
 
@@ -1217,4 +1224,216 @@ test('MentorSidebarProvider allows switching from Mock Mode to live Backend when
   assert.ok(lastHealthMsg);
   assert.equal(lastHealthMsg.health.mode, 'backend');
   assert.equal(lastHealthMsg.health.status, 'healthy');
+});
+
+test('TerminalCaptureService records failed command output with ANSI/secret sanitization and clears on exit 0', () => {
+  const { TerminalCaptureService } = loadTsModule('src/services/terminalCapture.ts', {
+    vscode: createVscodeMock(),
+  });
+  const service = new TerminalCaptureService(false);
+
+  const captured = service.recordExecutionResult({
+    commandLine: 'python order.py',
+    exitCode: 1,
+    terminalName: 'PowerShell',
+    rawOutput:
+      '\u001b[31mTraceback (most recent call last):\u001b[0m\n' +
+      '  File "order.py", line 4, in <module>\n' +
+      'IndexError: list index out of range\n' +
+      'API_KEY="sk-secret1234567890abcdef"',
+  });
+  assert.ok(captured);
+  assert.equal(captured.commandLine, 'python order.py');
+  assert.equal(captured.exitCode, 1);
+  assert.ok(!captured.sanitizedLog.includes('\u001b'));
+  assert.ok(captured.sanitizedLog.includes('[REDACTED]'));
+  assert.ok(!captured.sanitizedLog.includes('sk-secret1234567890abcdef'));
+
+  const cleared = service.recordExecutionResult({
+    commandLine: 'python order.py',
+    exitCode: 0,
+    terminalName: 'PowerShell',
+    rawOutput: 'OK',
+  });
+  assert.equal(cleared, null);
+  assert.equal(service.getLatestError(), null);
+  service.dispose();
+});
+
+test('Module 1 uploads user business docs, blocks BUSINESS_DOCS precheck without docs, and attaches TerminalCapture output', async () => {
+  const vscodeMock = createVscodeMock();
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+  const { TerminalCaptureService } = loadTsModule('src/services/terminalCapture.ts', {
+    vscode: vscodeMock,
+  });
+
+  const mockService = new MockMentorService(5);
+  const client = new MentorApiClient(
+    () => ({ useMockMode: true, backendBaseUrl: 'http://127.0.0.1:8000' }),
+    mockService
+  );
+  const terminalCapture = new TerminalCaptureService(false);
+  terminalCapture.recordExecutionResult({
+    commandLine: 'python 01_index_error.py',
+    exitCode: 1,
+    terminalName: 'pwsh',
+    rawOutput: 'Traceback (most recent call last):\nIndexError: list index out of range',
+  });
+
+  const spyRequests = [];
+  const origAnalyze = client.analyzeDebug.bind(client);
+  client.analyzeDebug = async (req, signal) => {
+    spyRequests.push(req);
+    return origAnalyze(req, signal);
+  };
+
+  const provider = new MentorSidebarProvider(
+    {
+      collect: () => ({
+        ok: true,
+        data: {
+          code: 'def calc(total):\n    return total * 0.85',
+          language: 'python',
+          diagnostics: [],
+          file_context: {
+            relative_path: 'orders.py',
+            scope_mode: 'SELECTION',
+            start_line: 1,
+            end_line: 2,
+            document_version: 1,
+          },
+          selectionRange: null,
+        },
+      }),
+      getPreview: () => null,
+    },
+    client,
+    undefined,
+    undefined,
+    undefined,
+    terminalCapture
+  );
+  provider.view = {
+    webview: { postMessage: async () => true },
+  };
+  provider.refreshTerminalCapture();
+
+  // 1. BUSINESS_DOCS without docs -> blocked with openDocsAction=true
+  await provider.handleWebviewMessage({ command: 'setAnalysisMode', analysisMode: 'BUSINESS_DOCS' });
+  await provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Kiểm tra giúp tôi',
+    selectedLevel: 'BASIC_HINT',
+  });
+  assert.equal(provider.messages.at(-1).role, 'error');
+  assert.equal(provider.messages.at(-1).openDocsAction, true);
+
+  // 2. Upload a .md business rule doc and select it
+  const uploaded = await client.uploadDocument(
+    'order_business_rules.md',
+    Buffer.from('# VIP Rule\nVIP discount under 1,000,000 is 10%', 'utf8')
+  );
+  assert.equal(uploaded.status, 'SUCCESS');
+  await provider.handleWebviewMessage({ command: 'listDocuments' });
+  await provider.handleWebviewMessage({
+    command: 'toggleDocumentSelection',
+    documentId: uploaded.document_id,
+  });
+
+  // 3. Send question again -> attaches TerminalCapture log + forwards BUSINESS_DOCS + selected_document_ids
+  await provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Hàm tính giảm giá sai chỗ nào?',
+    selectedLevel: 'BASIC_HINT',
+  });
+  const lastReq = spyRequests.at(-1);
+  assert.equal(lastReq.analysis_mode, 'BUSINESS_DOCS');
+  assert.deepEqual(lastReq.selected_document_ids, [uploaded.document_id]);
+  assert.ok(lastReq.terminal_log && lastReq.terminal_log.includes('IndexError'));
+
+  const assistantMsg = provider.messages.at(-1);
+  assert.equal(assistantMsg.role, 'assistant');
+  assert.equal(assistantMsg.analysisMode, 'BUSINESS_DOCS');
+  assert.deepEqual(assistantMsg.usedUserDocs, ['order_business_rules.md']);
+
+  const html = provider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
+  assert.ok(html.includes('id="docsPanel"'));
+  assert.ok(html.includes('id="terminalCaptureBar"'));
+  terminalCapture.dispose();
+});
+
+test('MentorSidebarProvider avoids stale MOCK MODE startup when useMockMode=false and switches cleanly via modal & switchToBackend', async () => {
+  const baseMock = createVscodeMock();
+  let capturedOptions = null;
+  const vscodeMock = {
+    ...baseMock,
+    window: {
+      ...baseMock.window,
+      showInformationMessage: async (_msg, options) => {
+        capturedOptions = options;
+        return 'Kết nối Backend thật';
+      },
+    },
+  };
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  // 1. When useMockMode is false, initial HTML must NOT render MOCK MODE
+  const liveClient = new MentorApiClient(() => ({
+    useMockMode: false,
+    backendBaseUrl: 'http://127.0.0.1:8000',
+  }));
+  const liveProvider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    liveClient
+  );
+  const liveHtml = liveProvider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
+  assert.ok(liveHtml.includes('Đang kết nối...'));
+  assert.ok(!liveHtml.includes('<span id="statusText">MOCK MODE</span>'));
+
+  // 2. When useMockMode is true, checkHealth opens modal prompt and switchToBackend works directly
+  let useMockMode = true;
+  const mockThenLiveClient = new MentorApiClient(() => ({
+    useMockMode,
+    backendBaseUrl: 'http://127.0.0.1:8000',
+  }));
+  mockThenLiveClient.checkHealth = async () =>
+    useMockMode
+      ? { mode: 'mock', status: 'mock', online: true }
+      : { mode: 'backend', status: 'healthy', online: true, backendUrl: 'http://127.0.0.1:8000' };
+  mockThenLiveClient.listDocuments = async () => ({ documents: [], total: 0 });
+
+  const posted = [];
+  const switchProvider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    mockThenLiveClient,
+    undefined,
+    undefined,
+    async () => {
+      useMockMode = false;
+    }
+  );
+  switchProvider.view = {
+    webview: {
+      postMessage: async (msg) => {
+        posted.push(msg);
+        return true;
+      },
+    },
+  };
+
+  await switchProvider.handleWebviewMessage({ command: 'checkHealth' });
+  assert.equal(capturedOptions?.modal, true);
+  assert.equal(useMockMode, false);
+  assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.status, 'healthy');
+
+  // Re-enable mock mode and verify direct inline switchToBackend action works with zero prompt
+  useMockMode = true;
+  switchProvider.syncConfigurationChanges();
+  await switchProvider.handleWebviewMessage({ command: 'switchToBackend' });
+  assert.equal(useMockMode, false);
+  assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.status, 'healthy');
 });

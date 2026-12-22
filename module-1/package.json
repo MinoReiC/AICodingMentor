@@ -115,6 +115,7 @@
   "scripts": {
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.js --production",
+    "package": "npx @vscode/vsce package --no-dependencies --out ai-coding-mentor.vsix",
     "watch": "node esbuild.js --watch",
     "compile": "node esbuild.js",
     "typecheck": "tsc --noEmit",
