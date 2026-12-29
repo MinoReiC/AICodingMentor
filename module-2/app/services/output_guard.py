@@ -42,6 +42,6 @@ def find_pedagogy_violations(
             cited_source_lines.add(source_line)
         else:
             violations.append("Level 2 chỉ được trích biểu thức có nguyên văn trong source.")
-    if len(cited_source_lines) > 1:
-        violations.append("Level 2 chỉ được trích tối đa một dòng mã nguồn.")
+    if len(cited_source_lines) > 3:
+        violations.append("Level 2 chỉ được trích tối đa ba dòng mã nguồn có sẵn.")
     return list(dict.fromkeys(violations))

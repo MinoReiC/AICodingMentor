@@ -26,24 +26,24 @@
       ]
     },
     "Level 2": {
-      "instructions": "Giải thích nguyên nhân và hướng dẫn xác nhận. Không đưa code sửa, bản vá hoặc code block. Có thể trích tối đa một biểu thức ngắn có nguyên văn trong source; không được tạo biểu thức thay thế. Dùng lời thường để mô tả hành vi và kết quả kiểm tra.",
+      "instructions": "Chỉ rõ điểm code gặp vấn đề (tên file/hàm, số dòng tính theo line_offset), phân loại rõ loại lỗi (cú pháp, biên dịch, runtime, logic hoặc nghiệp vụ), giải thích chi tiết nguyên nhân tại sao bị lỗi và cách tự xác nhận. Không đưa code sửa, bản vá hoặc code block; không tự viết biểu thức sửa thay thế (chỉ trích tối đa các biểu thức ngắn có nguyên văn trong source hoặc diễn đạt bằng chữ thường).",
       "steps": [
         {
           "title": "Dấu hiệu",
-          "instruction": "Nêu các biểu hiện có căn cứ và bằng chứng liên quan trong dữ liệu nhận được."
+          "instruction": "Chỉ rõ vị trí code bị lỗi (hàm, dòng), loại lỗi (cú pháp/biên dịch/runtime/logic/nghiệp vụ) và các biểu hiện có căn cứ từ dữ liệu nhận được."
         },
         {
           "title": "Nguyên nhân",
-          "instruction": "Giải thích từng nguyên nhân có bằng chứng và mối liên hệ giữa các lỗi. Nếu chưa đủ căn cứ, mô tả giả thuyết và dữ kiện còn thiếu."
+          "instruction": "Giải thích chi tiết tại sao dòng code tại vị trí đó lại gây lỗi hoặc sai lệch yêu cầu, dựa trên bằng chứng hiện có."
         },
         {
           "title": "Cách xác nhận",
-          "instruction": "Đề xuất cách xác nhận từng vấn đề đã nêu. Với lỗi xuất hiện sau lỗi chặn thực thi, nêu thứ tự kiểm tra và kết quả mong đợi."
+          "instruction": "Đề xuất cách kiểm tra hoặc ca đầu vào mẫu bằng lời thường để tự tái hiện và xác nhận từng vấn đề đã nêu."
         }
       ]
     },
     "Level 3": {
-      "instructions": "Đưa một bản sửa tối thiểu trong suggested_code cho các vấn đề có đủ căn cứ trong snippet. Khi loại lỗi đã biết, vị trí nằm trong snippet và phân tích cú pháp hỗ trợ ngôn ngữ, phải trả toàn bộ source đã sửa; không để suggested_code là null. Chỉ đặt null khi bằng chứng thực sự chưa đủ.",
+      "instructions": "Dựa trực tiếp vào phần chẩn đoán trước đó (nếu conversation_history đã có giải thích) hoặc phân tích hiện tại để đưa một bản sửa tối thiểu trong suggested_code cho các vấn đề có đủ căn cứ trong snippet. Khi loại lỗi đã biết, vị trí nằm trong snippet và phân tích cú pháp hỗ trợ ngôn ngữ, phải trả toàn bộ source đã sửa; không để suggested_code là null. Chỉ đặt null khi bằng chứng thực sự chưa đủ.",
       "steps": [
         {
           "title": "Dấu hiệu",

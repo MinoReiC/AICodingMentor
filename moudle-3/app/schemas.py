@@ -1,6 +1,6 @@
 """Contract 2 JSON models for the internal API."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_validator
 
@@ -41,6 +41,7 @@ class DiagnoseRequest(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True)]
     code_snippet: str | None = None
     relative_path: str | None = None
+    scope_mode: Literal["SELECTION", "ACTIVE_FILE"] = "ACTIVE_FILE"
     line_offset: LineNumber | None = None
     language: str | None = "plaintext"
     parsed_error: ParsedError | None = None
@@ -48,6 +49,9 @@ class DiagnoseRequest(BaseModel):
     terminal_log: str | None = None
     conversation_history: list[HistoryMessage] = Field(default_factory=list)
     execution_trace: dict | None = None
+    debug_runtime_state: dict[str, Any] | None = None
+    user_hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1500)] | None = None
+    recurring_mistakes: list[str] = Field(default_factory=list, max_length=10)
 
 
 class Reference(BaseModel):
@@ -93,6 +97,9 @@ class DiagnoseResponse(BaseModel):
     references: list[Reference]
     confidence: ConfidenceReport
     validation: ValidationReport
+    error_category: str | None = None
+    hypothesis_feedback: str | None = None
+    agent_trace: dict[str, Any] | None = None
     error: None = None
 
     @model_validator(mode="after")

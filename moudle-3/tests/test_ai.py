@@ -5,10 +5,13 @@ from unittest.mock import AsyncMock, patch
 
 from app.ai import (
     AIServiceError,
+    DEFAULT_TIMEOUT_SECONDS,
     FixDraft,
     HintDraft,
+    MAX_TIMEOUT_SECONDS,
     _is_loopback_url,
     check_llm_health,
+    configured_timeout,
     request_guidance,
 )
 
@@ -37,6 +40,17 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
     def test_accepts_local_ollama_on_an_alternate_loopback_port(self):
         self.assertTrue(_is_loopback_url("http://127.0.0.1:11435"))
         self.assertFalse(_is_loopback_url("http://127.0.0.1"))
+
+    def test_timeout_defaults_to_90s_and_accepts_higher_practical_budget(self):
+        with patch.dict(os.environ, {"AI_TIMEOUT_SECONDS": ""}, clear=False):
+            self.assertEqual(configured_timeout(), float(DEFAULT_TIMEOUT_SECONDS))
+            self.assertGreaterEqual(DEFAULT_TIMEOUT_SECONDS, 90)
+        with patch.dict(os.environ, {"AI_TIMEOUT_SECONDS": "120"}, clear=False):
+            self.assertEqual(configured_timeout(), 120.0)
+        with patch.dict(os.environ, {"AI_TIMEOUT_SECONDS": str(MAX_TIMEOUT_SECONDS + 1)}, clear=False):
+            with self.assertRaises(AIServiceError) as ctx:
+                configured_timeout()
+            self.assertEqual(ctx.exception.error_code, "AI_CONFIGURATION_INVALID")
 
     async def test_sends_schema_constrained_request_to_local_ollama(self):
         client = AsyncMock()
@@ -128,6 +142,30 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.steps, ["Kiểm tra"])
         self.assertEqual(client.post.await_count, 2)
+        retry_sys = client.post.await_args_list[1].kwargs["json"]["messages"][0]["content"]
+        self.assertIn("YÊU CẦU SỬA CẤU TRÚC JSON", retry_sys)
+
+    async def test_repeated_malformed_model_output_returns_ai_invalid_response_not_unavailable(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = FakeResponse('{"steps": ["incomplete"]}')
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            with self.assertRaises(AIServiceError) as ctx:
+                await request_guidance(
+                    '{"message":"test"}',
+                    "instructions",
+                    step_count=4,
+                    allow_code=True,
+                )
+
+        self.assertEqual(ctx.exception.error_code, "AI_INVALID_RESPONSE")
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(client.post.await_count, 3)
 
     async def test_retry_for_lower_level_guardrail_includes_level_specific_guidance(self):
         client = AsyncMock()
@@ -155,8 +193,10 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result.steps, ["Hãy đối chiếu giới hạn vòng lặp."])
-        retry_instructions = client.post.await_args_list[1].kwargs["json"]["messages"][0]["content"]
+        retry_messages = client.post.await_args_list[1].kwargs["json"]["messages"]
+        retry_instructions = retry_messages[0]["content"]
         self.assertIn("chỉ giữ tối đa một biểu thức ngắn", retry_instructions)
+        self.assertFalse(any(m.get("role") == "assistant" for m in retry_messages))
 
     async def test_repeated_guardrail_violation_returns_guardrail_violation_error_code(self):
         client = AsyncMock()

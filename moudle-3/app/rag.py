@@ -51,6 +51,37 @@ def chunk_text(text: str, *, chunk_size: int = 800, chunk_overlap: int = 100) ->
     return [chunk.strip() for chunk in splitter.split_text(text) if chunk.strip()]
 
 
+_SECTION_HEADING_RE = re.compile(
+    r"(?m)^(?:#{1,4}\s+.+|(?:Điều|Mục|Phần|Section|Chapter|FR-[A-Z0-9-]+|\d+(?:\.\d+)*\.)\s+[^\r\n]{2,100})$"
+)
+
+
+def _chunk_page_with_sections(
+    text: str,
+    *,
+    chunk_size: int = 800,
+    chunk_overlap: int = 100,
+    start_index: int = 0,
+    fallback_section: str = "Nội dung chính",
+) -> list[dict[str, Any]]:
+    chunks = chunk_text(text, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    active_section = fallback_section
+    enriched: list[dict[str, Any]] = []
+    for offset, chunk in enumerate(chunks):
+        headings = _SECTION_HEADING_RE.findall(chunk)
+        chunk_section = headings[0].lstrip("#").strip()[:120] if headings else active_section
+        if headings:
+            active_section = headings[-1].lstrip("#").strip()[:120]
+        enriched.append(
+            {
+                "text": chunk,
+                "section_title": chunk_section,
+                "chunk_index": start_index + offset,
+            }
+        )
+    return enriched
+
+
 def stable_chunk_id(document_id: str, content_version: str, index: int) -> str:
     identity = f"{document_id}:{content_version}:{index}".encode("utf-8")
     return hashlib.sha256(identity).hexdigest()
@@ -208,9 +239,17 @@ class RagService:
         version = hashlib.sha256(content.encode("utf-8")).hexdigest()
         documents: list[str] = []
         metadatas: list[dict[str, Any]] = []
+        running_index = 0
+        fallback_section = Path(file_name).name
         for page in pages:
-            for chunk in chunk_text(page["text"]):
-                documents.append(chunk)
+            enriched_chunks = _chunk_page_with_sections(
+                page["text"],
+                start_index=running_index,
+                fallback_section=fallback_section,
+            )
+            running_index += len(enriched_chunks)
+            for item in enriched_chunks:
+                documents.append(item["text"])
                 metadatas.append(
                     {
                         "document_id": document_id,
@@ -219,6 +258,8 @@ class RagService:
                         "user_id": user_id or "",
                         "file_name": file_name,
                         "page": int(page["page"]),
+                        "section_title": item["section_title"],
+                        "chunk_index": int(item["chunk_index"]),
                         "programming_language": self._programming_language(file_name),
                     }
                 )
@@ -435,6 +476,61 @@ class RagService:
             remaining = [m for m in global_ranked if m not in reserved_user]
             return (reserved_user + remaining)[:limit]
         return ranked[:limit]
+
+    def get_user_document_overview(
+        self,
+        *,
+        user_id: str | None,
+        selected_document_ids: list[str] | None = None,
+        exclude_chunk_ids: set[str] | None = None,
+        max_chars: int = 3200,
+    ) -> list[dict[str, Any]]:
+        if not self._ready or self._collection is None or not user_id or not user_id.strip():
+            return []
+        if not hasattr(self._collection, "get"):
+            return []
+
+        scope_filter = self._build_user_scope_filter(user_id.strip(), selected_document_ids)
+        try:
+            raw = self._collection.get(where=scope_filter, include=["documents", "metadatas"])
+        except Exception:
+            return []
+
+        ids = raw.get("ids") or []
+        documents = raw.get("documents") or []
+        metadatas = raw.get("metadatas") or []
+        excluded = exclude_chunk_ids or set()
+
+        ordered: list[tuple[tuple[str, int, int], dict[str, Any]]] = []
+        for chunk_id, text, metadata in zip(ids, documents, metadatas):
+            if not text or not metadata or chunk_id in excluded:
+                continue
+            file_name = str(metadata.get("file_name") or "")
+            page = int(metadata.get("page") or 1)
+            chunk_index = int(metadata.get("chunk_index") or 0)
+            ordered.append(
+                (
+                    (file_name, page, chunk_index),
+                    {
+                        "chunk_id": chunk_id,
+                        "text": text,
+                        "metadata": metadata,
+                        "distance": 0.45,
+                        "relevance": 0.55,
+                    },
+                )
+            )
+        ordered.sort(key=lambda item: item[0])
+
+        overview: list[dict[str, Any]] = []
+        total_chars = 0
+        for _, chunk in ordered:
+            chunk_len = len(chunk["text"])
+            if overview and total_chars + chunk_len > max_chars:
+                break
+            overview.append(chunk)
+            total_chars += min(chunk_len, max_chars)
+        return overview
 
 
 rag_service = RagService()

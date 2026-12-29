@@ -225,6 +225,46 @@ class DatabaseManager:
             logger.error("history_read_failed failure_type=%s", type(error).__name__)
             return []
 
+    def get_last_request_snippet(
+        self,
+        session_id: str,
+        client_id: str,
+    ) -> str | None:
+        if not settings.enable_history_storage:
+            with self._memory_lock:
+                self._prune_memory_sessions()
+                session = self._memory_sessions.get((client_id, session_id))
+                if not session:
+                    return None
+                return session.get("last_snippet")
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """SELECT r.code_snippet
+                               FROM debug_requests r
+                               JOIN debug_sessions s ON s.session_id = r.session_id
+                               WHERE r.session_id = %s AND s.client_id = %s
+                               ORDER BY r.created_at DESC LIMIT 1""",
+                            (session_id, client_id),
+                        )
+                        row = cur.fetchone()
+                return row["code_snippet"] if row else None
+            with self._sq_conn() as conn:
+                row = conn.execute(
+                    """SELECT r.code_snippet
+                       FROM debug_requests r
+                       JOIN debug_sessions s ON s.session_id = r.session_id
+                       WHERE r.session_id = ? AND s.client_id = ?
+                       ORDER BY r.created_at DESC LIMIT 1""",
+                    (session_id, client_id),
+                ).fetchone()
+                return row["code_snippet"] if row else None
+        except Exception as error:
+            logger.error("last_snippet_read_failed failure_type=%s", type(error).__name__)
+            return None
+
     def save_debug_turn(
         self,
         *,
@@ -278,6 +318,7 @@ class DatabaseManager:
                     self._memory_sessions[key] = session
                 session["updated_at"] = now
                 session["expires_at"] = monotonic() + MEMORY_SESSION_TTL_SECONDS
+                session["last_snippet"] = code_snippet
                 session["messages"].extend(
                     [
                         {"role": "user", "level": hint_level, "content": prompt_text, "created_at": now},
@@ -625,6 +666,198 @@ class DatabaseManager:
             cur = conn.execute("DELETE FROM rag_documents WHERE document_id = ?", (document_id,))
             conn.commit()
             return cur.rowcount > 0
+
+    def _ensure_sqlite_mistake_schema(self, conn) -> None:
+        conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS user_mistake_stats (
+                client_id TEXT NOT NULL,
+                language TEXT NOT NULL DEFAULT 'plaintext',
+                error_category TEXT NOT NULL,
+                occurrence_count INTEGER NOT NULL DEFAULT 1,
+                last_error_type TEXT,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (client_id, language, error_category)
+            )
+            '''
+        )
+        try:
+            conn.execute("ALTER TABLE debug_requests ADD COLUMN error_category TEXT")
+        except Exception:
+            pass
+
+    def _ensure_pg_mistake_schema(self, conn) -> None:
+        if getattr(self, "_pg_mistake_schema_ready", False):
+            return
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE debug_requests ADD COLUMN IF NOT EXISTS error_category VARCHAR(50)")
+            cur.execute(
+                '''
+                CREATE TABLE IF NOT EXISTS user_mistake_stats (
+                    client_id VARCHAR(120) NOT NULL,
+                    language VARCHAR(50) NOT NULL DEFAULT 'plaintext',
+                    error_category VARCHAR(50) NOT NULL,
+                    occurrence_count INT NOT NULL DEFAULT 1,
+                    last_error_type VARCHAR(120),
+                    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (client_id, language, error_category)
+                )
+                '''
+            )
+            cur.execute(
+                '''
+                CREATE INDEX IF NOT EXISTS idx_user_mistake_stats_client_count
+                    ON user_mistake_stats(client_id, occurrence_count DESC, last_seen_at DESC)
+                '''
+            )
+        conn.commit()
+        self._pg_mistake_schema_ready = True
+
+    def record_user_mistake(
+        self,
+        *,
+        client_id: str,
+        language: str,
+        error_category: str | None,
+        error_type: str | None = None,
+    ) -> None:
+        normalized_cat = (error_category or "").strip().upper()
+        if not normalized_cat or normalized_cat == "UNKNOWN":
+            return
+        normalized_lang = (language or "plaintext").strip().lower() or "plaintext"
+        normalized_err = (error_type or "")[:120] or None
+        now = utc_now_iso()
+
+        if not settings.enable_history_storage:
+            store = getattr(self, "_memory_mistakes", None)
+            if store is None:
+                store = {}
+                self._memory_mistakes = store
+            with self._memory_lock:
+                client_map = store.setdefault(client_id, {})
+                key = (normalized_lang, normalized_cat)
+                existing = client_map.get(key)
+                if existing:
+                    existing["count"] = int(existing["count"]) + 1
+                    existing["last_error_type"] = normalized_err or existing.get("last_error_type")
+                    existing["last_seen_at"] = now
+                else:
+                    client_map[key] = {
+                        "language": normalized_lang,
+                        "error_category": normalized_cat,
+                        "count": 1,
+                        "last_error_type": normalized_err,
+                        "last_seen_at": now,
+                    }
+            return
+
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    self._ensure_pg_mistake_schema(conn)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            '''
+                            INSERT INTO user_mistake_stats
+                                (client_id, language, error_category, occurrence_count, last_error_type, last_seen_at)
+                            VALUES (%s, %s, %s, 1, %s, %s)
+                            ON CONFLICT (client_id, language, error_category)
+                            DO UPDATE SET
+                                occurrence_count = user_mistake_stats.occurrence_count + 1,
+                                last_error_type = COALESCE(EXCLUDED.last_error_type, user_mistake_stats.last_error_type),
+                                last_seen_at = EXCLUDED.last_seen_at
+                            ''',
+                            (client_id, normalized_lang, normalized_cat, normalized_err, now),
+                        )
+                    conn.commit()
+            else:
+                with self._sq_conn() as conn:
+                    self._ensure_sqlite_mistake_schema(conn)
+                    conn.execute(
+                        '''
+                        INSERT INTO user_mistake_stats
+                            (client_id, language, error_category, occurrence_count, last_error_type, last_seen_at)
+                        VALUES (?, ?, ?, 1, ?, ?)
+                        ON CONFLICT (client_id, language, error_category)
+                        DO UPDATE SET
+                            occurrence_count = occurrence_count + 1,
+                            last_error_type = COALESCE(excluded.last_error_type, last_error_type),
+                            last_seen_at = excluded.last_seen_at
+                        ''',
+                        (client_id, normalized_lang, normalized_cat, normalized_err, now),
+                    )
+                    conn.commit()
+        except Exception as error:
+            logger.error("mistake_record_failed failure_type=%s", type(error).__name__)
+
+    def get_top_user_mistakes(self, client_id: str, limit: int = 5) -> list[dict[str, Any]]:
+        if not settings.enable_history_storage:
+            store = getattr(self, "_memory_mistakes", {})
+            with self._memory_lock:
+                items = list(store.get(client_id, {}).values())
+            items.sort(key=lambda r: (int(r.get("count") or 0), str(r.get("last_seen_at") or "")), reverse=True)
+            return items[:limit]
+
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    self._ensure_pg_mistake_schema(conn)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            '''
+                            SELECT language, error_category, occurrence_count AS count, last_error_type, last_seen_at
+                            FROM user_mistake_stats
+                            WHERE client_id = %s
+                            ORDER BY occurrence_count DESC, last_seen_at DESC
+                            LIMIT %s
+                            ''',
+                            (client_id, limit),
+                        )
+                        rows = cur.fetchall()
+                for row in rows:
+                    row["last_seen_at"] = row["last_seen_at"].isoformat()
+                return rows
+            with self._sq_conn() as conn:
+                self._ensure_sqlite_mistake_schema(conn)
+                cur = conn.execute(
+                    '''
+                    SELECT language, error_category, occurrence_count AS count, last_error_type, last_seen_at
+                    FROM user_mistake_stats
+                    WHERE client_id = ?
+                    ORDER BY occurrence_count DESC, last_seen_at DESC
+                    LIMIT ?
+                    ''',
+                    (client_id, limit),
+                )
+                return [dict(r) for r in cur.fetchall()]
+        except Exception as error:
+            logger.error("mistake_read_failed failure_type=%s", type(error).__name__)
+            return []
+
+    def clear_user_mistakes(self, client_id: str) -> int:
+        if not settings.enable_history_storage:
+            store = getattr(self, "_memory_mistakes", {})
+            with self._memory_lock:
+                removed = len(store.pop(client_id, {}))
+            return removed
+
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    self._ensure_pg_mistake_schema(conn)
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM user_mistake_stats WHERE client_id = %s", (client_id,))
+                        deleted = cur.rowcount
+                    conn.commit()
+                return deleted
+            with self._sq_conn() as conn:
+                self._ensure_sqlite_mistake_schema(conn)
+                cur = conn.execute("DELETE FROM user_mistake_stats WHERE client_id = ?", (client_id,))
+                conn.commit()
+                return cur.rowcount
+        except Exception as error:
+            logger.error("mistake_clear_failed failure_type=%s", type(error).__name__)
+            return 0
 
 
 db = DatabaseManager()

@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
-DEFAULT_TIMEOUT_SECONDS = 22
+DEFAULT_TIMEOUT_SECONDS = 90
+MAX_TIMEOUT_SECONDS = 180
 MAX_ATTEMPTS = 3
 SUPPORTED_PROVIDERS = {"ollama", "openai_compatible"}
 logger = logging.getLogger(__name__)
@@ -49,10 +50,28 @@ class HintDraft(BaseModel):
 
     steps: list[str]
     reference_ids: list[str] = Field(default_factory=list)
+    hypothesis_feedback: str | None = None
 
 
 class FixDraft(HintDraft):
     suggested_code: str | None
+
+
+class AnalysisDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root_cause_notes: str = Field(min_length=1)
+    error_category: Literal[
+        "SYNTAX",
+        "COMPILATION",
+        "RUNTIME",
+        "LOGIC",
+        "INTEGRATION",
+        "QUALITY",
+        "BUSINESS_RULE",
+        "UNKNOWN",
+    ] = "UNKNOWN"
+    dry_run_trace: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,9 +157,9 @@ def _read_config() -> LLMConfig:
         timeout = float(config.get("AI_TIMEOUT_SECONDS") or DEFAULT_TIMEOUT_SECONDS)
     except (TypeError, ValueError):
         timeout = 0
-    if not 0 < timeout <= DEFAULT_TIMEOUT_SECONDS:
+    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
         raise AIServiceError(
-            f"AI_TIMEOUT_SECONDS phải lớn hơn 0 và tối đa {DEFAULT_TIMEOUT_SECONDS}.",
+            f"AI_TIMEOUT_SECONDS phải lớn hơn 0 và tối đa {MAX_TIMEOUT_SECONDS}.",
             error_code="AI_CONFIGURATION_INVALID",
         )
 
@@ -280,6 +299,95 @@ async def check_llm_health(cfg: LLMConfig | None = None) -> tuple[str, str, str]
         return resolved.provider, resolved.model, "unavailable"
 
 
+async def request_analysis_notes(
+    input_data: str,
+    instructions: str,
+    *,
+    timeout_seconds: float | None = None,
+    num_predict: int = 280,
+) -> tuple[str, str]:
+    """Run lightweight Analyzer Agent call to produce private evidence-based root cause notes."""
+    cfg = _read_config()
+    timeout = cfg.timeout
+    if timeout_seconds is not None:
+        timeout = min(timeout, timeout_seconds)
+    if timeout <= 0:
+        raise AIRequestTimeout("Ngân sách thời gian Analyzer Node đã hết.")
+
+    response_schema = AnalysisDraft.model_json_schema()
+    response_schema["additionalProperties"] = False
+    provider_name = _provider_label(cfg)
+    messages = [
+        {"role": "system", "content": instructions},
+        {"role": "user", "content": input_data},
+    ]
+
+    if cfg.provider == "ollama":
+        endpoint = f"{cfg.base_url}/api/chat"
+        payload: dict = {
+            "model": cfg.model,
+            "messages": messages,
+            "format": response_schema,
+            "stream": False,
+            "keep_alive": "15m",
+            "options": {"temperature": 0.1, "num_predict": num_predict},
+        }
+    else:
+        endpoint = _openai_chat_url(cfg.base_url)
+        payload = {
+            "model": cfg.model,
+            "messages": messages,
+            "temperature": 0.1,
+            "max_tokens": num_predict,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "analyzer_notes",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            },
+        }
+
+    headers = _build_auth_headers(cfg)
+    client_timeout = httpx.Timeout(timeout, connect=min(timeout, 2.5))
+    try:
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(timeout=client_timeout) as client:
+                post_kwargs: dict = {"json": payload}
+                if headers:
+                    post_kwargs["headers"] = headers
+                response = await client.post(endpoint, **post_kwargs)
+                if cfg.provider == "openai_compatible" and response.status_code in (400, 422):
+                    payload["response_format"] = {"type": "json_object"}
+                    response = await client.post(endpoint, **post_kwargs)
+                response.raise_for_status()
+                data = response.json()
+                if cfg.provider == "ollama":
+                    content = data.get("message", {}).get("content")
+                else:
+                    choices = data.get("choices") or []
+                    content = (
+                        choices[0].get("message", {}).get("content")
+                        if choices and isinstance(choices[0], dict)
+                        else None
+                    )
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError(f"{provider_name} analyzer returned empty content")
+                draft = AnalysisDraft.model_validate_json(_extract_json_content(content))
+                combined = draft.root_cause_notes.strip()
+                if draft.dry_run_trace.strip():
+                    combined = f"{combined}\nDry-run: {draft.dry_run_trace.strip()}"
+                return combined, draft.error_category
+    except (TimeoutError, httpx.TimeoutException):
+        raise AIRequestTimeout(f"{provider_name} vượt quá ngân sách Analyzer Node.") from None
+    except AIServiceError:
+        raise
+    except (ValueError, ValidationError, httpx.HTTPError) as error:
+        raise AIServiceError(f"Analyzer Node tạm bỏ qua ({type(error).__name__}).") from None
+
+
 async def request_guidance(
     input_data: str,
     instructions: str,
@@ -290,6 +398,11 @@ async def request_guidance(
     timeout_seconds: float | None = None,
     num_predict: int = 900,
     available_reference_ids: list[str] | None = None,
+    require_hypothesis_feedback: bool = False,
+    max_attempts: int = MAX_ATTEMPTS,
+    defer_validation_retry: bool = False,
+    retry_attempt: int = 0,
+    correction_message: str | None = None,
 ) -> HintDraft:
     cfg = _read_config()
     timeout = cfg.timeout
@@ -305,6 +418,16 @@ async def request_guidance(
     required_fields = list(response_schema.get("required") or [])
     if "reference_ids" not in required_fields:
         required_fields.append("reference_ids")
+    if require_hypothesis_feedback:
+        response_schema["properties"]["hypothesis_feedback"] = {
+            "type": "string",
+            "minLength": 5,
+            "description": "Concise constructive feedback comparing user_hypothesis against actual root cause.",
+        }
+        if "hypothesis_feedback" not in required_fields:
+            required_fields.append("hypothesis_feedback")
+    else:
+        response_schema.get("properties", {}).pop("hypothesis_feedback", None)
     response_schema["required"] = required_fields
     if available_reference_ids is not None:
         ref_prop = response_schema["properties"]["reference_ids"]
@@ -317,7 +440,9 @@ async def request_guidance(
     provider_name = _provider_label(cfg)
     base_instructions = instructions
     if cfg.provider == "openai_compatible":
-        schema_keys = '"steps", "reference_ids"' + (', "suggested_code"' if allow_code else "")
+        schema_keys = '"steps", "reference_ids"' + (', "suggested_code"' if allow_code else "") + (
+            ', "hypothesis_feedback"' if require_hypothesis_feedback else ""
+        )
         base_instructions = (
             f"{instructions}\n"
             f"BẮT BUỘC trả về JSON hợp lệ duy nhất khớp chính xác các khóa ({schema_keys}); "
@@ -328,6 +453,10 @@ async def request_guidance(
         {"role": "system", "content": base_instructions},
         {"role": "user", "content": input_data},
     ]
+    if correction_message and correction_message.strip():
+        base_messages.append({"role": "user", "content": correction_message.strip()})
+
+    initial_temp = 0.1 if retry_attempt == 0 else min(0.65, 0.25 + 0.15 * retry_attempt)
 
     if cfg.provider == "ollama":
         endpoint = f"{cfg.base_url}/api/chat"
@@ -337,14 +466,14 @@ async def request_guidance(
             "format": response_schema,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"temperature": 0.1, "num_predict": num_predict},
+            "options": {"temperature": initial_temp, "num_predict": num_predict},
         }
     else:
         endpoint = _openai_chat_url(cfg.base_url)
         payload = {
             "model": cfg.model,
             "messages": list(base_messages),
-            "temperature": 0.1,
+            "temperature": initial_temp,
             "max_tokens": num_predict,
             "stream": False,
             "response_format": {
@@ -359,12 +488,14 @@ async def request_guidance(
 
     headers = _build_auth_headers(cfg)
     use_json_object_fallback = False
+    effective_max_attempts = max(1, max_attempts)
 
     try:
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(timeout=timeout) as client:
-                for attempt in range(MAX_ATTEMPTS):
-                    temp = 0.1 if attempt == 0 else (0.25 + 0.15 * attempt)
+                for attempt in range(effective_max_attempts):
+                    effective_attempt = max(attempt, retry_attempt)
+                    temp = 0.1 if effective_attempt == 0 else min(0.65, 0.25 + 0.15 * effective_attempt)
                     if cfg.provider == "ollama":
                         payload["options"]["temperature"] = temp
                     else:
@@ -418,7 +549,9 @@ async def request_guidance(
                                 attempt + 1,
                                 "|".join(violations),
                             )
-                            if attempt == MAX_ATTEMPTS - 1:
+                            if defer_validation_retry and effective_max_attempts == 1:
+                                return draft
+                            if attempt == effective_max_attempts - 1:
                                 raise AIServiceError(
                                     f"{provider_name} tiếp tục vi phạm quy tắc nội dung sau hai lần tạo lại.",
                                     error_code="GUARDRAIL_VIOLATION",
@@ -433,7 +566,7 @@ async def request_guidance(
                                 user_correction = (
                                     "Phản hồi trên vi phạm quy tắc: "
                                     + "; ".join(violations)
-                                    + ". Hãy sửa lại JSON, đặc biệt suggested_code phải là code thuần túy hợp lệ cú pháp và không có ``` hay số dòng."
+                                    + ". Hãy sửa lại JSON từ đầu: mỗi phần tử trong steps chỉ viết 1-2 câu văn xuôi mô tả đúng bước đó (không chèn tiêu đề hay đánh số 1./2./3./4. bên trong), và suggested_code phải là code thuần túy hợp lệ cú pháp không có ``` hay số dòng."
                                 )
                             else:
                                 retry_note = (
@@ -450,23 +583,38 @@ async def request_guidance(
                                     if bad_ticks
                                     else ""
                                 )
+                                joined_violations = "; ".join(violations)
+                                needs_code_strip = bool(bad_ticks) or any(
+                                    tok in joined_violations.lower()
+                                    for tok in ("backtick", "code", "biểu thức", "trích")
+                                )
                                 user_correction = (
                                     "Phản hồi JSON vừa rồi vi phạm: "
-                                    + "; ".join(violations)
+                                    + joined_violations
                                     + "."
                                     + bad_hint
-                                    + " Hãy viết lại toàn bộ JSON CHỈ BẰNG VĂN XUÔI TIẾNG VIỆT, không chứa bất kỳ dấu backtick (`) hay code nào."
+                                    + (
+                                        " Hãy viết lại toàn bộ JSON CHỈ BẰNG VĂN XUÔI TIẾNG VIỆT, tuyệt đối không dùng bất kỳ dấu backtick (`), cặp ngoặc hàm hay biểu thức code nào."
+                                        if needs_code_strip
+                                        else " Hãy viết lại toàn bộ JSON mới từ đầu bằng văn xuôi tiếng Việt rõ ràng (nhắc đủ tên hàm và tên tham số bằng chữ thường, không chèn dấu backtick hay khối code)."
+                                    )
                                 )
-                            payload["messages"] = [
+                            retry_messages = [
                                 {"role": "system", "content": base_instructions + retry_note + "\n- ".join(violations)},
                                 {"role": "user", "content": input_data},
-                                {"role": "assistant", "content": content},
                                 {"role": "user", "content": user_correction},
                             ]
+                            payload["messages"] = retry_messages
                             continue
                         return draft
                     except httpx.HTTPStatusError as error:
                         status_code = error.response.status_code
+                        logger.warning(
+                            "llm_http_status_error provider=%s attempt=%s status_code=%s",
+                            cfg.provider,
+                            attempt + 1,
+                            status_code,
+                        )
                         if status_code in (401, 403):
                             raise AIServiceError(
                                 f"Xác thực với {provider_name} thất bại (kiểm tra LLM_API_KEY).",
@@ -482,18 +630,51 @@ async def request_guidance(
                             raise AIServiceError(hint) from None
                         if status_code not in (408, 429, 500, 502, 503, 504):
                             raise AIServiceError(f"{provider_name} từ chối yêu cầu chẩn đoán.") from None
-                        if attempt == MAX_ATTEMPTS - 1:
+                        if attempt == effective_max_attempts - 1:
                             raise AIServiceError(f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).") from None
-                    except (ValueError, ValidationError):
-                        if attempt == MAX_ATTEMPTS - 1:
-                            raise AIServiceError(f"{provider_name} trả về nội dung không đúng cấu trúc yêu cầu.") from None
+                    except (ValueError, ValidationError) as error:
+                        logger.warning(
+                            "llm_malformed_output provider=%s attempt=%s error_type=%s",
+                            cfg.provider,
+                            attempt + 1,
+                            type(error).__name__,
+                        )
+                        if attempt == effective_max_attempts - 1:
+                            raise AIServiceError(
+                                f"{provider_name} trả về nội dung không đúng cấu trúc yêu cầu.",
+                                status_code=502,
+                                error_code="AI_INVALID_RESPONSE",
+                            ) from None
+                        schema_note = (
+                            f"\n\nYÊU CẦU SỬA CẤU TRÚC JSON: Phản hồi trước bị cắt ngắn, thiếu khóa hoặc sai số phần tử trong steps "
+                            f"(bắt buộc đúng {step_count} phần tử chuỗi ngắn gọn mỗi phần tử 1–2 câu, không bọc code block trong steps"
+                            + (", và phải có suggested_code hợp lệ" if allow_code else "")
+                            + "). Hãy viết thật súc tích và đóng đủ JSON."
+                        )
+                        payload["messages"] = [
+                            {"role": "system", "content": base_instructions + schema_note},
+                            {"role": "user", "content": input_data},
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Hãy xuất lại duy nhất JSON hợp lệ với đúng {step_count} phần tử chuỗi ngắn gọn trong steps"
+                                    + (', "suggested_code", và "reference_ids"' if allow_code else ' và "reference_ids"')
+                                    + ", không thêm bước thừa và không để JSON bị cắt ngang."
+                                ),
+                            },
+                        ]
 
                     await asyncio.sleep(0.2 * (attempt + 1))
     except (TimeoutError, httpx.TimeoutException):
         raise AIRequestTimeout(f"{provider_name} vượt quá ngân sách thời gian xử lý.") from None
     except AIServiceError:
         raise
-    except httpx.HTTPError:
+    except httpx.HTTPError as error:
+        logger.warning(
+            "llm_transport_error provider=%s error_type=%s",
+            cfg.provider,
+            type(error).__name__,
+        )
         location = "Ollama cục bộ" if cfg.provider == "ollama" and not cfg.allow_remote else provider_name
         raise AIServiceError(f"Không thể kết nối tới {location}.") from None
 

@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: password123
       POSTGRES_DB: coding_mentor
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -21,13 +21,13 @@ services:
     build: .
     container_name: mentor_backend
     ports:
-      - "8000:8000"
+      - "${BACKEND_HOST_PORT:-8000}:8000"
     environment:
       DATABASE_URL: postgresql://postgres:password123@db:5432/coding_mentor
       SQLITE_FALLBACK_PATH: /app/mentor_local.db
       ENABLE_HISTORY_STORAGE: "true"
-      AI_ENGINE_URL: http://host.docker.internal:8001
-      AI_TIMEOUT_SECONDS: "25"
+      AI_ENGINE_URL: ${AI_ENGINE_URL:-http://host.docker.internal:8001}
+      AI_TIMEOUT_SECONDS: "${AI_TIMEOUT_SECONDS:-95}"
       MOCK_AI_MODE: "${MOCK_AI_MODE:-false}"
       MODULE3_INTERNAL_TOKEN: ${MODULE3_INTERNAL_TOKEN:?Set MODULE3_INTERNAL_TOKEN in module-2/.env}
       ACCESS_TOKEN: ""

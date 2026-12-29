@@ -196,3 +196,48 @@ def test_standard_mode_skips_user_docs_and_business_docs_forwards_selected_doc(m
     monkeypatch.setattr(settings, "mock_ai_mode", True)
     del_resp = client.delete(f"/api/v1/documents/{doc_id}", headers={"X-Client-Id": CLIENT_A})
     assert del_resp.status_code == 200
+
+
+def test_reuploading_same_filename_dedupes_identical_and_updates_modified_content(monkeypatch):
+    monkeypatch.setattr(settings, "mock_ai_mode", True)
+    content_v1 = b"# Rules v1\nVIP discount under 1,000,000 is 10%.\n"
+    content_v2 = b"# Rules v2\nVIP discount under 1,000,000 is 15% and max total discount is 35%.\n"
+
+    upload_1 = client.post(
+        "/api/v1/documents",
+        headers={"X-Client-Id": CLIENT_A},
+        files={"file": ("srs_rules.md", content_v1, "text/markdown")},
+    )
+    assert upload_1.status_code == 200
+    doc_v1 = upload_1.json()
+    doc_id = doc_v1["document_id"]
+
+    # Re-uploading identical bytes keeps the exact same document_id without duplicating entries
+    upload_same = client.post(
+        "/api/v1/documents",
+        headers={"X-Client-Id": CLIENT_A},
+        files={"file": ("srs_rules.md", content_v1, "text/markdown")},
+    )
+    assert upload_same.status_code == 200
+    assert upload_same.json()["document_id"] == doc_id
+
+    # Re-uploading modified bytes with the same filename updates in place on the same document_id
+    upload_v2 = client.post(
+        "/api/v1/documents",
+        headers={"X-Client-Id": CLIENT_A},
+        files={"file": ("srs_rules.md", content_v2, "text/markdown")},
+    )
+    assert upload_v2.status_code == 200
+    doc_v2 = upload_v2.json()
+    assert doc_v2["document_id"] == doc_id
+    assert doc_v2["file_size_bytes"] == len(content_v2)
+
+    listed = client.get("/api/v1/documents", headers={"X-Client-Id": CLIENT_A})
+    assert listed.status_code == 200
+    matching = [d for d in listed.json()["documents"] if d["file_name"] == "srs_rules.md"]
+    assert len(matching) == 1
+    assert matching[0]["document_id"] == doc_id
+    assert matching[0]["file_size_bytes"] == len(content_v2)
+
+    del_resp = client.delete(f"/api/v1/documents/{doc_id}", headers={"X-Client-Id": CLIENT_A})
+    assert del_resp.status_code == 200

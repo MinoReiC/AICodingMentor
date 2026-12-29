@@ -7,7 +7,7 @@ const ANSI_CSI_REGEX =
 
 const BEARER_TOKEN_REGEX = /\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi;
 const KNOWN_API_KEY_REGEX =
-  /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9\-_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+  /\b(?:gsk_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9\-_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
 const DB_CONNECTION_STRING_REGEX =
   /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|mssql):\/\/[^\s'"`<>]+/gi;
 const ENV_SECRET_REGEX =
@@ -19,7 +19,7 @@ const LOG_START_OR_FRAME_REGEX =
 const LOG_CONTINUATION_REGEX =
   /^(?:\s+|\.\.\.\s+\d+\s+more\b|\^+|~+|\s*\|)/;
 
-function redactSecrets(text: string): string {
+export function redactSecrets(text: string): string {
   return text
     .replace(DB_CONNECTION_STRING_REGEX, '[REDACTED]')
     .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]')

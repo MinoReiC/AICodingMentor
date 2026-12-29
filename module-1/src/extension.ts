@@ -11,6 +11,7 @@ import {
 } from './services/apiClient';
 import { ClientIdentityService } from './services/clientIdentity';
 import { ContextCollector } from './services/contextCollector';
+import { DebugContextService } from './services/debugContext';
 import { DIFF_SCHEME, SuggestedCodeContentProvider } from './services/diffProvider';
 import { MockMentorService } from './services/mockMentorService';
 import { TerminalCaptureService } from './services/terminalCapture';
@@ -65,6 +66,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
   const diffProvider = new SuggestedCodeContentProvider();
   const terminalCapture = new TerminalCaptureService(true);
+  const debugContext = new DebugContextService();
+  debugContext.register();
   const setUseMockMode = async (enabled: boolean): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
     const inspected = cfg.inspect<boolean>('useMockMode');
@@ -99,6 +102,47 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
+  const setBackendBaseUrl = async (nextUrl: string): Promise<void> => {
+    const normalized = nextUrl.trim().replace(/\/+$/, '');
+    if (!normalized) {
+      return;
+    }
+    const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
+    const inspected = cfg.inspect<string>('backendBaseUrl');
+    try {
+      await cfg.update('backendBaseUrl', normalized, vscode.ConfigurationTarget.Global);
+    } catch {
+      // Ignore if global settings are read-only in this environment.
+    }
+    if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+      if (inspected?.workspaceValue !== undefined) {
+        try {
+          await cfg.update('backendBaseUrl', normalized, vscode.ConfigurationTarget.Workspace);
+        } catch {
+          // Ignore if workspace configuration is read-only.
+        }
+      }
+      for (const folder of vscode.workspace.workspaceFolders) {
+        const folderCfg = vscode.workspace.getConfiguration('aiCodingMentor', folder.uri);
+        const folderInspected = folderCfg.inspect<string>('backendBaseUrl');
+        if (
+          folderInspected?.workspaceFolderValue !== undefined ||
+          folderInspected?.workspaceValue !== undefined
+        ) {
+          try {
+            await folderCfg.update(
+              'backendBaseUrl',
+              normalized,
+              vscode.ConfigurationTarget.WorkspaceFolder
+            );
+          } catch {
+            // Ignore if folder .vscode/settings.json is read-only or unavailable.
+          }
+        }
+      }
+    }
+  };
+
   const sidebarProvider = new MentorSidebarProvider(
     contextCollector,
     apiClient,
@@ -107,7 +151,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     async () => {
       await setUseMockMode(false);
     },
-    terminalCapture
+    terminalCapture,
+    setBackendBaseUrl,
+    debugContext
   );
   void sidebarProvider.refreshHealth();
 
@@ -116,6 +162,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     terminalCapture,
     terminalCapture.onDidChange(() => {
       sidebarProvider.refreshTerminalCapture();
+    }),
+    debugContext,
+    debugContext.onDidChangeState(() => {
+      sidebarProvider.refreshDebugContext();
     }),
     vscode.workspace.registerTextDocumentContentProvider(
       DIFF_SCHEME,

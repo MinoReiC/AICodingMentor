@@ -10,6 +10,7 @@ import {
   SessionListResponse,
   SessionSummary,
   UserDocumentItem,
+  UserMistakesResponse,
 } from '../types/contract';
 import { MockMentorService } from './mockMentorService';
 
@@ -23,7 +24,7 @@ export interface MentorClientConfig {
   clientId?: string;
 }
 
-export const DEFAULT_ANALYZE_TIMEOUT_MS = 30_000;
+export const DEFAULT_ANALYZE_TIMEOUT_MS = 105_000;
 export const HEALTH_TIMEOUT_MS = 5_000;
 export const MAX_PAYLOAD_BYTES = 102_400;
 export const DEFAULT_MAX_CODE_LINES = 300;
@@ -892,7 +893,7 @@ export class MentorApiClient {
     if (raw === 'SOLUTION' || raw === 'Level 3') {
       return 'SOLUTION';
     }
-    return 'BASIC_HINT';
+    return 'DETAILED_EXPLANATION';
   }
 
   private normalizeReferences(raw: unknown): ReferenceItem[] {
@@ -930,8 +931,90 @@ export class MentorApiClient {
       used_user_docs: Array.isArray(raw.used_user_docs)
         ? raw.used_user_docs.map((item) => String(item))
         : [],
+      error_category:
+        typeof raw.error_category === 'string' && raw.error_category.trim()
+          ? raw.error_category
+          : null,
+      hypothesis_feedback:
+        typeof raw.hypothesis_feedback === 'string' && raw.hypothesis_feedback.trim()
+          ? raw.hypothesis_feedback
+          : null,
+      agent_trace:
+        raw.agent_trace && typeof raw.agent_trace === 'object'
+          ? (raw.agent_trace as Record<string, unknown>)
+          : null,
       error: raw.error ?? null,
     };
+  }
+
+  public async getMistakeProfile(
+    limit: number = 5,
+    signal?: AbortSignal
+  ): Promise<UserMistakesResponse> {
+    if (this.isMockMode()) {
+      return this.mockService.getMistakeProfile(limit);
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/profile/mistakes?limit=${encodeURIComponent(String(limit))}`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+
+    const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    const rawMistakes = Array.isArray(obj.mistakes) ? obj.mistakes : [];
+    return {
+      client_id: String(obj.client_id ?? ''),
+      mistakes: rawMistakes.map((item) => {
+        const m = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+        return {
+          language: String(m.language ?? 'plaintext'),
+          error_category: String(m.error_category ?? 'UNKNOWN'),
+          count: Number(m.count ?? 0),
+          last_error_type: typeof m.last_error_type === 'string' ? m.last_error_type : null,
+          last_seen_at: typeof m.last_seen_at === 'string' ? m.last_seen_at : null,
+        };
+      }),
+      total_recorded: Number(obj.total_recorded ?? 0),
+      storage_backend: String(obj.storage_backend ?? 'postgresql'),
+    };
+  }
+
+  public async resetMistakeProfile(signal?: AbortSignal): Promise<void> {
+    if (this.isMockMode()) {
+      await this.mockService.resetMistakeProfile();
+      return;
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/profile/mistakes`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'DELETE',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
   }
 
   private isAnalyzeDebugResponse(payload: unknown): payload is DebugAnalyzeResponse {

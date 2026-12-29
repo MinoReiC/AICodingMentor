@@ -63,6 +63,34 @@ class SecurityAndContractTests(unittest.TestCase):
 
         self.assertTrue(violations)
 
+    def test_guardrails_block_python_semicolon_hallucination_without_blocking_cpp(self):
+        py_semicolon_violations = validate_guidance(
+            level="Level 2",
+            answer="Nguyên nhân: Lỗi do thiếu dấu chấm phẩy (;) sau câu lệnh if.",
+            suggested_code=None,
+            source_code="if value > 0\n    return True",
+            language="python",
+        )
+        py_code_semicolon_violations = validate_guidance(
+            level="Level 3",
+            answer="Hướng sửa: thêm dấu chấm phẩy sau if.",
+            suggested_code="def f():\n    if value > 0;\n        return True",
+            source_code="def f()\n    return 1",
+            language="python",
+            require_solution=True,
+        )
+        cpp_semicolon_ok = validate_guidance(
+            level="Level 2",
+            answer="Thiếu dấu chấm phẩy ở cuối câu lệnh khai báo trong C++.",
+            suggested_code=None,
+            source_code="int x = 1",
+            language="cpp",
+        )
+
+        self.assertTrue(py_semicolon_violations)
+        self.assertTrue(py_code_semicolon_violations)
+        self.assertEqual(cpp_semicolon_ok, [])
+
     def test_lower_level_guardrails_keep_level_specific_source_excerpt_limits(self):
         source = "if index < len(items):\n    value = items[index]"
         prose = validate_guidance(
@@ -117,6 +145,41 @@ class SecurityAndContractTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["error"]["code"], "INTERNAL_AUTH_REQUIRED")
+
+    def test_python_syntax_valid_rejects_hallucinated_missing_colon(self):
+        source = (
+            "def append_item(item, bucket=[]):\n"
+            "    bucket.append(item)\n"
+            "    return bucket\n"
+        )
+        hallucinated = validate_guidance(
+            level="Level 2",
+            answer="Hàm append_item(item, bucket=[]) thiếu dấu hai chấm ':' ở cuối dòng tiêu đề def.",
+            suggested_code=None,
+            source_code=source,
+            language="python",
+            syntax_valid=True,
+        )
+        hallucinated_syntax = validate_guidance(
+            level="Level 1",
+            answer="Lỗi SyntaxError ở dòng def append_item vì chưa đóng cú pháp đúng.",
+            suggested_code=None,
+            source_code=source,
+            language="python",
+            syntax_valid=True,
+        )
+        valid_mutable = validate_guidance(
+            level="Level 2",
+            answer="Tham số mặc định bucket=[] là một list khả biến nên được dùng chung giữa các lần gọi hàm.",
+            suggested_code=None,
+            source_code=source,
+            language="python",
+            syntax_valid=True,
+        )
+
+        self.assertTrue(hallucinated)
+        self.assertTrue(hallucinated_syntax)
+        self.assertEqual(valid_mutable, [])
 
 
 if __name__ == "__main__":

@@ -47,6 +47,35 @@ export interface AnalyzeDebugRequest {
   use_user_docs?: boolean;
   analysis_mode?: AnalysisMode;
   selected_document_ids?: string[];
+  debug_runtime_state?: DebugRuntimeState | null;
+  user_hypothesis?: string | null;
+}
+
+export interface DebugRuntimeState {
+  session_name: string;
+  session_type?: string;
+  stopped_reason?: string;
+  file_path?: string;
+  line?: number;
+  frame_name?: string;
+  stack_frames?: Array<{ name: string; file: string; line: number }>;
+  variables: Record<string, string>;
+  captured_at?: string;
+}
+
+export interface MistakeStatItem {
+  language: string;
+  error_category: string;
+  count: number;
+  last_error_type?: string | null;
+  last_seen_at?: string | null;
+}
+
+export interface UserMistakesResponse {
+  client_id: string;
+  mistakes: MistakeStatItem[];
+  total_recorded: number;
+  storage_backend: string;
 }
 
 export interface ReferenceItem {
@@ -70,6 +99,9 @@ export interface DebugAnalyzeResponse {
   references: ReferenceItem[];
   analysis_mode?: ResolvedAnalysisMode;
   used_user_docs?: string[];
+  error_category?: string | null;
+  hypothesis_feedback?: string | null;
+  agent_trace?: Record<string, unknown> | null;
   error: ApiErrorPayload | string | null;
 }
 

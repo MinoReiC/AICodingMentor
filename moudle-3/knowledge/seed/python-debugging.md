@@ -21,5 +21,8 @@ Accessing `mapping[key]` when `key` is absent raises `KeyError`. Common causes i
 ## SyntaxError, IndentationError, and Mutable Default Arguments
 `SyntaxError` and `IndentationError` are caught before runtime by Python's parser/AST. Frequent causes are missing colons `:` after `def`/`if`/`for`, unclosed parentheses or brackets on preceding lines, `=` instead of `==` in conditions, or mixing tabs and spaces. Also watch for logic bugs from mutable default arguments (`def add_item(x, items=[]):`), which share one list across calls; use `items=None` and initialize `if items is None: items = []`.
 
+## Mutating a List While Iterating (remove, pop, del inside for)
+Calling `items.remove(x)`, `items.pop(i)`, or `del items[i]` directly inside `for x in items:` runs without raising any runtime exception yet silently skips elements. Python's list iterator tracks a hidden index counter (`0, 1, 2, ...`): when an element at index `i` is removed, all subsequent elements shift left by one slot (`i + 1` moves to `i`), while the iterator still advances to `i + 1`, skipping the moved element—for example `[-1, -2, 3]` removes `-1` and skips `-2`. Checking `if not items:` does NOT fix this bug. Fix it safely by building a filtered list with a list comprehension (`[x for x in items if ...]`) or iterating over a shallow copy (`for x in items[:]:` or `items.copy()`).
+
 ## Python Verification Checklist
 Reproduce the failing case with a minimal input, then test boundary inputs: empty sequence `[]` or `""`, single element `[x]`, zero/negative numbers, `None`, and typical multi-element inputs. Never claim runtime success unless tests actually ran.

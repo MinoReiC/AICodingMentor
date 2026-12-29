@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 
@@ -22,7 +23,7 @@ from app.schemas import (
     ValidationReport,
 )
 from app.services.output_guard import find_pedagogy_violations
-from app.services.parser import extract_code_window, parse_error_context
+from app.services.parser import extract_code_window, filter_diagnostics_for_scope, parse_error_context
 
 LEVEL_TO_HINT: dict[SelectedLevel, HintLevel] = {
     "BASIC_HINT": "Level 1",
@@ -146,6 +147,31 @@ def _resolve_business_doc_context(
     )
 
 
+_SECRET_PATTERNS = (
+    re.compile(r"\b(gsk_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b"),
+    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)((?:password|passwd|pwd|secret|api_key|apikey|token|access_token)\s*[:=]\s*)(['\"]?)[^\s,'\"};]+(['\"]?)"),
+)
+
+
+def _redact_secret_text(value: str) -> str:
+    cleaned = value
+    cleaned = _SECRET_PATTERNS[0].sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[2].sub(r"\1\2[REDACTED]\3", cleaned)
+    return cleaned
+
+
+def _sanitize_runtime_state(value):
+    if isinstance(value, str):
+        return _redact_secret_text(value[:400])
+    if isinstance(value, list):
+        return [_sanitize_runtime_state(item) for item in value[:25]]
+    if isinstance(value, dict):
+        return {str(k)[:80]: _sanitize_runtime_state(v) for k, v in list(value.items())[:25]}
+    return value
+
+
 def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
     error_type = payload.parsed_error.error_type if payload.parsed_error else "Unknown"
     error_line = payload.parsed_error.error_line if payload.parsed_error else None
@@ -210,6 +236,13 @@ def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
         for doc_id, name in zip(payload.selected_document_ids, payload.user_doc_names)
     ]
 
+    hint_feedback = None
+    if payload.user_hypothesis and payload.user_hypothesis.strip():
+        hint_feedback = (
+            "Giả thuyết của bạn đi đúng hướng khi tập trung vào điều kiện dừng và dữ liệu đầu vào; "
+            "hãy đối chiếu thêm phần tử cuối cùng để kiểm chứng đầy đủ."
+        )
+
     return {
         "request_id": payload.request_id,
         "session_id": payload.session_id,
@@ -235,6 +268,21 @@ def _build_mock_ai_response(payload: Contract2DiagnoseRequest) -> dict:
                 },
             ],
             "warnings": ["Đây là response mô phỏng; không dùng để nghiệm thu chất lượng AI."],
+        },
+        "error_category": (
+            "BUSINESS_RULE"
+            if payload.analysis_mode == "BUSINESS_DOCS"
+            else (
+                payload.parsed_error.error_category
+                if payload.parsed_error and payload.parsed_error.error_category != "LOGIC_OR_MANUAL"
+                else "LOGIC"
+            )
+        ),
+        "hypothesis_feedback": hint_feedback,
+        "agent_trace": {
+            "analyzer_mode": "mock",
+            "nodes_executed": ["analyzer", "mentor", "validator"],
+            "retry_count": 0,
         },
         "error": None,
     }
@@ -291,9 +339,24 @@ async def run_debug_orchestration(
         _resolve_business_doc_context(req, client_id=client_id, request_id=request_id)
     )
 
-    parsed_error = parse_error_context(req.language or "plaintext", req.diagnostics, req.terminal_log)
+    scoped_diagnostics = filter_diagnostics_for_scope(req.diagnostics, req.file_context)
+    parsed_error = parse_error_context(
+        req.language or "plaintext",
+        scoped_diagnostics,
+        req.terminal_log,
+        file_context=req.file_context,
+    )
     code_snippet, line_offset = extract_code_window(req.code, req.file_context, parsed_error.error_line)
-    raw_history = db.get_recent_messages(session_id, client_id=client_id, limit=5)
+    prev_snippet = db.get_last_request_snippet(session_id, client_id=client_id) if req.session_id else None
+    same_snippet = (
+        prev_snippet is None
+        or " ".join(prev_snippet.split()) == " ".join(code_snippet.split())
+    )
+    raw_history = (
+        db.get_recent_messages(session_id, client_id=client_id, limit=5)
+        if same_snippet
+        else []
+    )
     history_items = [
         HistoryMessage(
             role="assistant" if message["role"] in ("assistant", "mentor") else "user",
@@ -303,6 +366,27 @@ async def run_debug_orchestration(
         for message in raw_history
     ]
 
+    scope_mode = (
+        "SELECTION"
+        if req.file_context and req.file_context.scope_mode == "SELECTION"
+        else "ACTIVE_FILE"
+    )
+    sanitized_runtime_state = (
+        _sanitize_runtime_state(req.debug_runtime_state)
+        if req.debug_runtime_state is not None
+        else None
+    )
+    sanitized_hypothesis = (
+        _redact_secret_text(req.user_hypothesis.strip())
+        if req.user_hypothesis and req.user_hypothesis.strip()
+        else None
+    )
+    top_mistakes = db.get_top_user_mistakes(client_id, limit=5)
+    recurring_mistakes = [
+        f"{item['error_category']} ({item['count']} lần - {item['language']})"
+        for item in top_mistakes
+        if item.get("error_category")
+    ]
     contract2_payload = Contract2DiagnoseRequest(
         request_id=request_id,
         session_id=session_id,
@@ -314,13 +398,17 @@ async def run_debug_orchestration(
         message=req.message,
         code_snippet=code_snippet,
         relative_path=req.file_context.relative_path if req.file_context else None,
+        scope_mode=scope_mode,
         line_offset=line_offset,
         language=req.language or "plaintext",
         hint_level=hint_level,
         parsed_error=parsed_error,
-        raw_diagnostics=[item.model_dump(exclude_none=True) for item in req.diagnostics],
+        raw_diagnostics=[item.model_dump(exclude_none=True) for item in scoped_diagnostics],
         terminal_log=req.terminal_log,
         conversation_history=history_items,
+        debug_runtime_state=sanitized_runtime_state,
+        user_hypothesis=sanitized_hypothesis,
+        recurring_mistakes=recurring_mistakes,
         execution_trace=None,
     )
 
@@ -351,7 +439,7 @@ async def run_debug_orchestration(
             raise AppException(
                 504,
                 "AI_ENGINE_TIMEOUT",
-                "AI Engine vượt thời gian chờ 25 giây.",
+                f"AI Engine vượt thời gian chờ {int(settings.ai_timeout_seconds)} giây.",
             ) from None
         except httpx.HTTPError:
             db.log_audit(request_id, "ai_orchestration", 503, "AI_SERVICE_UNAVAILABLE")
@@ -405,7 +493,11 @@ async def run_debug_orchestration(
                     error_code or "unspecified",
                 )
             db.log_audit(request_id, "ai_orchestration", 502, "AI_INVALID_RESPONSE")
-            raise AppException(502, "AI_INVALID_RESPONSE", "AI Engine từ chối hoặc trả phản hồi không hợp lệ.")
+            raise AppException(
+                502,
+                "AI_INVALID_RESPONSE",
+                error_message or "AI Engine từ chối hoặc trả phản hồi không hợp lệ.",
+            )
 
         try:
             ai_body = response.json()
@@ -460,6 +552,22 @@ async def run_debug_orchestration(
         db.log_audit(request_id, "session_write", 404, "SESSION_NOT_FOUND")
         raise AppException(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên debugging được yêu cầu.") from None
 
+    resolved_error_category = ai_response.error_category or (
+        "BUSINESS_RULE"
+        if resolved_analysis_mode == "BUSINESS_DOCS"
+        else (
+            "LOGIC"
+            if parsed_error.error_category == "LOGIC_OR_MANUAL"
+            else parsed_error.error_category
+        )
+    )
+    db.record_user_mistake(
+        client_id=client_id,
+        language=req.language or "plaintext",
+        error_category=resolved_error_category,
+        error_type=parsed_error.error_type if parsed_error else None,
+    )
+
     db.log_audit(request_id, "debug_analyze", 200, None)
     return DebugAnalyzeResponse(
         request_id=request_id,
@@ -474,5 +582,8 @@ async def run_debug_orchestration(
         validation=ai_response.validation,
         analysis_mode=resolved_analysis_mode,
         used_user_docs=used_user_doc_names,
+        error_category=resolved_error_category,
+        hypothesis_feedback=ai_response.hypothesis_feedback,
+        agent_trace=ai_response.agent_trace,
         error=None,
     )

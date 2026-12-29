@@ -13,7 +13,7 @@ from app.exceptions import (
     unhandled_exception_handler,
     validation_exception_handler,
 )
-from app.routers import admin_knowledge, debug, documents, health, sessions
+from app.routers import admin_knowledge, debug, documents, health, profile, sessions
 
 
 @asynccontextmanager
@@ -109,3 +109,4 @@ app.include_router(debug.router)
 app.include_router(sessions.router)
 app.include_router(documents.router)
 app.include_router(admin_knowledge.router)
+app.include_router(profile.router)

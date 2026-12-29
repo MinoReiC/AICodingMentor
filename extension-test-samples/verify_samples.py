@@ -96,6 +96,13 @@ def main() -> int:
         f"bytes={bytes_08}, lines={lines_08}",
     ))
 
+    py09 = run_cmd([sys.executable, "python/09_mutate_list_in_loop.py"])
+    checks.append((
+        "python/09_mutate_list_in_loop.py -> runs without crash yet leaves consecutive negatives",
+        py09.returncode == 0 and "-2" in py09.stdout and "-4" in py09.stdout,
+        py09.stdout.strip(),
+    ))
+
     shell_err = run_cmd([sys.executable, "terminal-logs/trigger_real_terminal_error.py"])
     checks.append((
         "terminal-logs/trigger_real_terminal_error.py -> ANSI + secrets + ZeroDivisionError (exit != 0)",

@@ -55,3 +55,20 @@ def test_memory_history_expires_after_inactivity(monkeypatch):
 
     assert manager.session_owner("session-a") is None
     assert manager.get_recent_messages("session-a", client_id="client-a") == []
+
+
+def test_memory_last_request_snippet_is_scoped_by_client_and_ttl(monkeypatch):
+    monkeypatch.setattr(database.settings, "enable_history_storage", False)
+    clock = [200.0]
+    monkeypatch.setattr(database, "monotonic", lambda: clock[0])
+    manager = DatabaseManager.__new__(DatabaseManager)
+    manager._memory_lock = database.RLock()
+    manager._memory_sessions = {}
+    _save_turn(manager, "session-a", "one")
+    manager._memory_sessions[("client-a", "session-a")]["last_snippet"] = "def append_item(item, bucket=[]):\n    return bucket"
+
+    assert manager.get_last_request_snippet("session-a", client_id="client-a") == "def append_item(item, bucket=[]):\n    return bucket"
+    assert manager.get_last_request_snippet("session-a", client_id="client-b") is None
+
+    clock[0] += MEMORY_SESSION_TTL_SECONDS + 1
+    assert manager.get_last_request_snippet("session-a", client_id="client-a") is None

@@ -1,4 +1,5 @@
 from typing import Any, Literal
+import json
 from uuid import UUID
 from pathlib import PurePath, PureWindowsPath
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -65,13 +66,25 @@ class DebugAnalyzeRequest(BaseModel):
     message: str = Field(default="", max_length=4000)
     code: str = Field(default="", max_length=50000)
     language: str | None = "plaintext"
-    selected_level: SelectedLevel = "BASIC_HINT"
+    selected_level: SelectedLevel = "DETAILED_EXPLANATION"
     diagnostics: list[DiagnosticItem] = Field(default_factory=list)
     terminal_log: str | None = None
     file_context: FileContext | None = None
     use_user_docs: bool = True
     analysis_mode: AnalysisMode = "AUTO"
     selected_document_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    debug_runtime_state: dict[str, Any] | None = None
+    user_hypothesis: str | None = Field(default=None, max_length=1500)
+
+    @field_validator("debug_runtime_state")
+    @classmethod
+    def enforce_debug_runtime_size(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > 8192:
+            raise ValueError("debug_runtime_state vượt quá giới hạn 8 KB.")
+        return value
 
     @field_validator("request_id", "session_id")
     @classmethod
@@ -142,6 +155,9 @@ class Contract2DiagnoseResponse(BaseModel):
     references: list[ReferenceItem] = Field(default_factory=list)
     confidence: ConfidenceReport
     validation: ValidationReport
+    error_category: str | None = None
+    hypothesis_feedback: str | None = None
+    agent_trace: dict[str, Any] | None = None
     error: None = None
 
     @model_validator(mode="after")
@@ -166,6 +182,9 @@ class DebugAnalyzeResponse(BaseModel):
     validation: ValidationReport | None = None
     analysis_mode: ResolvedAnalysisMode = "STANDARD"
     used_user_docs: list[str] = Field(default_factory=list)
+    error_category: str | None = None
+    hypothesis_feedback: str | None = None
+    agent_trace: dict[str, Any] | None = None
     error: ErrorDetail | None = None
 
 
@@ -193,6 +212,7 @@ class Contract2DiagnoseRequest(BaseModel):
     message: str = ""
     code_snippet: str = ""
     relative_path: str | None = None
+    scope_mode: Literal["SELECTION", "ACTIVE_FILE"] = "ACTIVE_FILE"
     line_offset: int = 1
     language: str = "plaintext"
     hint_level: HintLevel = "Level 1"
@@ -200,6 +220,9 @@ class Contract2DiagnoseRequest(BaseModel):
     raw_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     terminal_log: str | None = None
     conversation_history: list[HistoryMessage] = Field(default_factory=list)
+    debug_runtime_state: dict[str, Any] | None = None
+    user_hypothesis: str | None = None
+    recurring_mistakes: list[str] = Field(default_factory=list)
     execution_trace: dict[str, Any] | None = None
 
 
@@ -215,3 +238,18 @@ class DocumentItemResponse(BaseModel):
     error_message: str | None = None
     created_at: str
     updated_at: str
+
+
+class MistakeStatItem(BaseModel):
+    language: str
+    error_category: str
+    count: int = Field(ge=1)
+    last_error_type: str | None = None
+    last_seen_at: str | None = None
+
+
+class UserMistakesResponse(BaseModel):
+    client_id: str
+    mistakes: list[MistakeStatItem] = Field(default_factory=list)
+    total_recorded: int = 0
+    storage_backend: str = "memory"

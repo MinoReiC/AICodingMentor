@@ -4,12 +4,14 @@ import {
   DebugAnalyzeResponse,
   DiagnosticItem,
   DocumentListResponse,
+  MistakeStatItem,
   ReferenceItem,
   SessionDetailResponse,
   SessionHistoryMessage,
   SessionListResponse,
   SessionSummary,
   UserDocumentItem,
+  UserMistakesResponse,
 } from '../types/contract';
 
 type IssueKind =
@@ -62,6 +64,7 @@ export class MockMentorService {
   private readonly delayMs: number;
   private readonly sessions = new Map<string, StoredMockSession>();
   private readonly documents = new Map<string, UserDocumentItem>();
+  private readonly mistakes = new Map<string, MistakeStatItem>();
 
   constructor(delayMs: number = DEFAULT_MOCK_DELAY_MS) {
     this.delayMs = delayMs;
@@ -166,6 +169,23 @@ export class MockMentorService {
 
     const resolvedMode = usedDocItems.length > 0 ? 'BUSINESS_DOCS' : 'STANDARD';
     const insight = this.inspectContext(request);
+    const errorCategory =
+      resolvedMode === 'BUSINESS_DOCS'
+        ? 'BUSINESS_RULE'
+        : insight.kind === 'SYNTAX_ERROR'
+          ? 'SYNTAX'
+          : insight.kind === 'GENERAL'
+            ? 'LOGIC'
+            : 'RUNTIME';
+    const hypothesisFeedback = request.user_hypothesis?.trim()
+      ? 'Giả thuyết của bạn đã nhắm gần đúng khu vực lỗi; hãy đối chiếu thêm giá trị biến biên và điều kiện dừng.'
+      : null;
+    const agentTrace = {
+      analyzer_mode: 'mock',
+      nodes_executed: ['analyzer', 'mentor', 'validator'],
+      retry_count: 0,
+      error_category: errorCategory,
+    };
     const references =
       usedDocItems.length > 0
         ? [
@@ -195,6 +215,9 @@ export class MockMentorService {
         references: usedNames.length > 0 ? references.slice(0, usedNames.length) : [],
         analysis_mode: resolvedMode,
         used_user_docs: usedNames,
+        error_category: errorCategory,
+        hypothesis_feedback: hypothesisFeedback,
+        agent_trace: agentTrace,
         error: null,
       };
     } else if (request.selected_level === 'DETAILED_EXPLANATION') {
@@ -208,6 +231,9 @@ export class MockMentorService {
         references,
         analysis_mode: resolvedMode,
         used_user_docs: usedNames,
+        error_category: errorCategory,
+        hypothesis_feedback: hypothesisFeedback,
+        agent_trace: agentTrace,
         error: null,
       };
     } else {
@@ -221,12 +247,55 @@ export class MockMentorService {
         references,
         analysis_mode: resolvedMode,
         used_user_docs: usedNames,
+        error_category: errorCategory,
+        hypothesis_feedback: hypothesisFeedback,
+        agent_trace: agentTrace,
         error: null,
       };
     }
 
+    this.recordMistakeInMemory(request.language || 'plaintext', errorCategory, insight.kind);
     this.recordTurnInMemory(request, response);
     return response;
+  }
+
+  public async getMistakeProfile(limit: number = 5): Promise<UserMistakesResponse> {
+    const sorted = Array.from(this.mistakes.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, limit);
+    return {
+      client_id: 'mock-client',
+      mistakes: sorted,
+      total_recorded: sorted.reduce((acc, item) => acc + item.count, 0),
+      storage_backend: 'mock',
+    };
+  }
+
+  public async resetMistakeProfile(): Promise<void> {
+    this.mistakes.clear();
+  }
+
+  private recordMistakeInMemory(
+    language: string,
+    errorCategory: string,
+    errorType: string
+  ): void {
+    const key = `${language.toLowerCase()}::${errorCategory}`;
+    const prev = this.mistakes.get(key);
+    const now = new Date().toISOString();
+    if (prev) {
+      prev.count += 1;
+      prev.last_error_type = errorType;
+      prev.last_seen_at = now;
+    } else {
+      this.mistakes.set(key, {
+        language: language.toLowerCase(),
+        error_category: errorCategory,
+        count: 1,
+        last_error_type: errorType,
+        last_seen_at: now,
+      });
+    }
   }
 
   public async listSessions(

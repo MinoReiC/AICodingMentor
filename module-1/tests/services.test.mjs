@@ -570,9 +570,8 @@ test('MentorSidebarProvider Webview renders XSS-safe markdown, Code Preview, Can
     levelCaption: makeElement('levelCaption'),
   };
   const levelBtns = [
-    makeElement('lvl1', { attrs: { 'data-level': 'BASIC_HINT' } }),
-    makeElement('lvl2', { attrs: { 'data-level': 'DETAILED_EXPLANATION' } }),
-    makeElement('lvl3', { attrs: { 'data-level': 'SOLUTION' } }),
+    makeElement('lvl1', { attrs: { 'data-level': 'DETAILED_EXPLANATION' } }),
+    makeElement('lvl2', { attrs: { 'data-level': 'SOLUTION' } }),
   ];
   const modeBtns = [
     makeElement('mAuto', { attrs: { 'data-mode': 'AUTO' } }),
@@ -931,6 +930,18 @@ test('ContextCollector collects 1-indexed diagnostics with code/severity and res
           code: { value: 'reportUndefinedVariable', target: {} },
           source: 'Pylance',
         },
+        {
+          message: '"Kiểm": Unknown word.',
+          severity: 3,
+          range: { start: { line: 1, character: 2 }, end: { line: 1, character: 6 } },
+          source: 'cSpell',
+        },
+        {
+          message: 'Hint noise',
+          severity: 3,
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+          source: 'IDE',
+        },
       ],
     },
   });
@@ -958,6 +969,23 @@ test('ContextCollector collects 1-indexed diagnostics with code/severity and res
   });
 
   selectionEmpty = false;
+  const selWithOutOfRange = collector.collect({ autoCollectDiagnostics: true });
+  assert.equal(selWithOutOfRange.ok, true);
+  assert.equal(selWithOutOfRange.data.file_context.scope_mode, 'SELECTION');
+  assert.equal(selWithOutOfRange.data.diagnostics.length, 1);
+
+  // When SELECTION only covers lines 1-2, diagnostic at line 3 must be excluded
+  const tightRangeCollector = new ContextCollector();
+  const prevEditor = vscodeMock.window.activeTextEditor;
+  vscodeMock.window.activeTextEditor = {
+    document: mockDoc,
+    selection: { isEmpty: false, start: { line: 0, character: 0 }, end: { line: 1, character: 5 } },
+  };
+  const tightRes = tightRangeCollector.collect({ autoCollectDiagnostics: true });
+  assert.equal(tightRes.data.diagnostics.length, 0);
+  assert.equal(tightRangeCollector.getPreview({ autoCollectDiagnostics: true }).error_count, 0);
+  vscodeMock.window.activeTextEditor = prevEditor;
+
   const selRes = collector.collect({ autoCollectDiagnostics: false });
   assert.equal(selRes.ok, true);
   assert.equal(selRes.data.file_context.scope_mode, 'SELECTION');
@@ -1069,7 +1097,7 @@ test('ContextCollector normalizes absolute paths from outside-workspace files to
   assert.equal(res.data.file_context.relative_path, 'standalone_bug.py');
 });
 
-test('MentorSidebarProvider escalates Level 1 -> Level 2 -> Level 3 without re-typing prompt and preserves context snapshot', async () => {
+test('MentorSidebarProvider defaults to Mức 1 (Giải thích lỗi) and escalates cleanly to Mức 2 (Giải pháp & Sửa) without re-running Mức 1', async () => {
   const vscodeMock = createVscodeMock();
   const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
     vscode: vscodeMock,
@@ -1089,7 +1117,7 @@ test('MentorSidebarProvider escalates Level 1 -> Level 2 -> Level 3 without re-t
     sentRequests.push(req);
     return {
       request_id: req.request_id,
-      session_id: req.session_id || 'sess-escalate-1',
+      session_id: req.session_id || 'sess-escalate-2level',
       status: 'success',
       level: req.selected_level,
       answer: `Answer for ${req.selected_level}`,
@@ -1131,48 +1159,48 @@ test('MentorSidebarProvider escalates Level 1 -> Level 2 -> Level 3 without re-t
     },
   };
 
-  // Step 1: initial question + traceback pasted in the single bottom input box at Level 1
+  // Step 1: initial question + traceback sent using default Mức 1 (DETAILED_EXPLANATION)
   await provider.handleWebviewMessage({
     command: 'sendMessage',
     message: 'Tại sao vòng lặp bị IndexError?\nTraceback (most recent call last):\n  File "test_loop.py", line 4\nIndexError: list index out of range',
-    selectedLevel: 'BASIC_HINT',
   });
   assert.equal(sentRequests.length, 1);
-  assert.equal(sentRequests[0].selected_level, 'BASIC_HINT');
+  assert.equal(sentRequests[0].selected_level, 'DETAILED_EXPLANATION');
   assert.equal(sentRequests[0].message, 'Tại sao vòng lặp bị IndexError?');
   assert.ok(sentRequests[0].terminal_log && sentRequests[0].terminal_log.includes('IndexError: list index out of range'));
-  assert.equal(provider.sessionId, 'sess-escalate-1');
+  assert.equal(provider.sessionId, 'sess-escalate-2level');
 
-  // Step 2: user closes editor / switches tab, then clicks Level 2 escalation button
+  // Step 2: user closes editor / switches tab, then clicks inline SOLUTION button -> ONLY 1 request sent (no re-run of Mức 1)
   editorOpen = false;
-  await provider.handleWebviewMessage({
-    command: 'escalateLevel',
-    targetLevel: 'DETAILED_EXPLANATION',
-  });
-  assert.equal(sentRequests.length, 2);
-  assert.equal(sentRequests[1].session_id, 'sess-escalate-1');
-  assert.equal(sentRequests[1].selected_level, 'DETAILED_EXPLANATION');
-  assert.ok(sentRequests[1].message.includes('Tại sao vòng lặp bị IndexError?'));
-  assert.ok(sentRequests[1].terminal_log && sentRequests[1].terminal_log.includes('IndexError: list index out of range'));
-  assert.equal(sentRequests[1].file_context.relative_path, 'test_loop.py');
-  assert.equal(sentRequests[1].file_context.scope_mode, 'SELECTION');
-
-  // Step 3: escalate to Level 3
   await provider.handleWebviewMessage({
     command: 'escalateLevel',
     targetLevel: 'SOLUTION',
     includeTerminal: false,
   });
-  assert.equal(sentRequests.length, 3);
-  assert.equal(sentRequests[2].session_id, 'sess-escalate-1');
-  assert.equal(sentRequests[2].selected_level, 'SOLUTION');
-  assert.ok(sentRequests[2].message.includes('Tại sao vòng lặp bị IndexError?'));
+  assert.equal(sentRequests.length, 2);
+  assert.equal(sentRequests[1].session_id, 'sess-escalate-2level');
+  assert.equal(sentRequests[1].selected_level, 'SOLUTION');
+  assert.ok(sentRequests[1].message.includes('Tại sao vòng lặp bị IndexError?'));
+  assert.equal(sentRequests[1].file_context.relative_path, 'test_loop.py');
+  assert.equal(sentRequests[1].file_context.scope_mode, 'SELECTION');
   assert.equal(provider.messages.at(-1).suggestedCode, 'for i in range(len(arr)):');
 
-  // Verify HTML includes escalate button markup for BASIC_HINT & DETAILED_EXPLANATION
+  // Step 3: selecting SOLUTION tab and clicking Send with empty message after Mức 1 also escalates directly
+  await provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: '   ',
+    selectedLevel: 'SOLUTION',
+    includeTerminal: false,
+  });
+  assert.equal(sentRequests.length, 3);
+  assert.equal(sentRequests[2].selected_level, 'SOLUTION');
+
+  // Verify HTML renders ONLY the 2 streamlined buttons (no redundant 3-level BASIC_HINT button)
   const html = provider.getHtmlForWebview({ cspSource: 'vscode-webview:' });
-  assert.ok(html.includes('Giải thích sâu hơn (Level 2)'));
-  assert.ok(html.includes('Xem giải pháp (Level 3)'));
+  assert.ok(html.includes('Mức 1<br />Giải thích lỗi'));
+  assert.ok(html.includes('Mức 2<br />Giải pháp &amp; Sửa'));
+  assert.ok(!html.includes('data-level="BASIC_HINT"'));
+  assert.ok(html.includes('Xem giải pháp &amp; sửa code →'));
   assert.ok(html.includes('data-action="escalate-level"'));
 });
 
@@ -1436,4 +1464,299 @@ test('MentorSidebarProvider avoids stale MOCK MODE startup when useMockMode=fals
   await switchProvider.handleWebviewMessage({ command: 'switchToBackend' });
   assert.equal(useMockMode, false);
   assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.status, 'healthy');
+});
+
+test('ContextCollector.collectForMessage resolves explicitly mentioned workspace file when nothing is highlighted', async () => {
+  const activeDoc = {
+    uri: { fsPath: 'd:\\repo\\test_loop.py', path: '/d:/repo/test_loop.py', toString: () => 'file:///d:/repo/test_loop.py' },
+    languageId: 'python',
+    version: 1,
+    lineCount: 2,
+    getText: () => 'print(1)\nprint(2)\n',
+  };
+  const mentionedContent = [
+    '# header',
+    'def append_item(item, bucket=[]):',
+    '    bucket.append(item)',
+    '    return bucket',
+    '',
+    'def check_positive(value)',
+    '    if value > 0',
+    '        return True',
+    '    return False',
+  ].join('\n');
+  const mentionedUri = {
+    fsPath: 'd:\\repo\\python\\03_syntax_and_mutable_default.py',
+    path: '/d:/repo/python/03_syntax_and_mutable_default.py',
+    toString: () => 'file:///d:/repo/python/03_syntax_and_mutable_default.py',
+  };
+  const mentionedDoc = {
+    uri: mentionedUri,
+    languageId: 'python',
+    version: 3,
+    lineCount: 9,
+    getText: () => mentionedContent,
+  };
+
+  let activeSelection = { isEmpty: true };
+  const vscodeMock = createVscodeMock({
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    window: {
+      activeTextEditor: {
+        document: activeDoc,
+        get selection() {
+          return activeSelection;
+        },
+      },
+    },
+    workspace: {
+      asRelativePath: (uri) =>
+        uri.fsPath.includes('03_syntax_and_mutable_default.py')
+          ? 'python\\03_syntax_and_mutable_default.py'
+          : 'test_loop.py',
+      findFiles: async (pattern) => {
+        if (String(pattern).includes('03_syntax_and_mutable_default.py')) {
+          return [mentionedUri];
+        }
+        return [];
+      },
+      openTextDocument: async (uri) => {
+        assert.equal(uri, mentionedUri);
+        return mentionedDoc;
+      },
+    },
+    languages: {
+      getDiagnostics: (uri) => {
+        if (uri === mentionedUri) {
+          return [
+            {
+              message: "Expected ':'",
+              severity: 0,
+              range: { start: { line: 5, character: 25 }, end: { line: 5, character: 25 } },
+              source: 'Pylance',
+            },
+          ];
+        }
+        return [];
+      },
+    },
+  });
+
+  const { ContextCollector } = loadTsModule('src/services/contextCollector.ts', {
+    vscode: vscodeMock,
+  });
+
+  const collector = new ContextCollector();
+  assert.deepEqual(
+    collector.extractMentionedFileCandidates('Kiểm tra toàn bộ file python/03_syntax_and_mutable_default.py giúp mình'),
+    ['python/03_syntax_and_mutable_default.py']
+  );
+
+  const wholeRes = await collector.collectForMessage(
+    'Kiểm tra lỗi toàn bộ file python/03_syntax_and_mutable_default.py giúp mình',
+    { autoCollectDiagnostics: true }
+  );
+  assert.equal(wholeRes.ok, true);
+  assert.equal(wholeRes.data.file_context.scope_mode, 'ACTIVE_FILE');
+  assert.equal(wholeRes.data.file_context.relative_path, 'python/03_syntax_and_mutable_default.py');
+  assert.equal(wholeRes.data.file_context.start_line, 1);
+  assert.equal(wholeRes.data.file_context.end_line, 9);
+  assert.equal(wholeRes.data.file_context.document_version, 3);
+  assert.equal(wholeRes.data.code, mentionedContent);
+  assert.equal(wholeRes.data.diagnostics.length, 1);
+  assert.equal(wholeRes.data.diagnostics[0].start_line, 6);
+
+  // SELECTION always takes precedence over mentioned filenames
+  activeSelection = {
+    isEmpty: false,
+    start: { line: 0, character: 0 },
+    end: { line: 0, character: 8 },
+  };
+  activeDoc.getText = (range) => (range ? 'print(1)' : 'print(1)\nprint(2)\n');
+  const selRes = await collector.collectForMessage(
+    'Xem giúp lỗi file python/03_syntax_and_mutable_default.py',
+    { maxCodeLines: 300 }
+  );
+  assert.equal(selRes.ok, true);
+  assert.equal(selRes.data.file_context.scope_mode, 'SELECTION');
+  assert.equal(selRes.data.file_context.relative_path, 'test_loop.py');
+});
+
+test('MentorSidebarProvider lets user update backend port/URL when checkHealth sees Backend Offline', async () => {
+  const baseMock = createVscodeMock();
+  const vscodeMock = {
+    ...baseMock,
+    window: {
+      ...baseMock.window,
+      showWarningMessage: async () => 'Đổi cổng / URL Backend',
+      showInputBox: async () => '8080',
+    },
+  };
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: vscodeMock,
+  });
+
+  let currentUrl = 'http://127.0.0.1:8000';
+  const client = new MentorApiClient(() => ({
+    useMockMode: false,
+    backendBaseUrl: currentUrl,
+  }));
+  client.checkHealth = async () =>
+    currentUrl === 'http://localhost:8080'
+      ? { mode: 'backend', status: 'healthy', online: true, backendUrl: currentUrl }
+      : { mode: 'backend', status: 'unhealthy', online: false, backendUrl: currentUrl };
+  client.listDocuments = async () => ({ documents: [], total: 0 });
+
+  const posted = [];
+  const provider = new MentorSidebarProvider(
+    { collect: () => ({ ok: false, reason: 'NO_ACTIVE_EDITOR', message: 'none' }), getPreview: () => null },
+    client,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (nextUrl) => {
+      currentUrl = nextUrl;
+    }
+  );
+  provider.view = {
+    webview: {
+      postMessage: async (msg) => {
+        posted.push(msg);
+        return true;
+      },
+    },
+  };
+
+  await provider.handleWebviewMessage({ command: 'checkHealth' });
+  assert.equal(currentUrl, 'http://localhost:8080');
+  assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.status, 'healthy');
+  assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.backendUrl, 'http://localhost:8080');
+});
+
+test('DAP formatter redacts secrets, enforces 20-variable limit, and caps payload size <= 3KB', () => {
+  const { redactSecrets } = loadTsModule('src/services/sanitizer.ts');
+  const { formatDapVariables, capDebugRuntimeState } = loadTsModule('src/services/dapFormatter.ts');
+
+  const rawVars = [
+    { name: 'scores', value: '[10, -5, -8]', type: 'list' },
+    { name: 'api_key', value: 'real-key-should-hide', type: 'str' },
+    { name: 'auth_header', value: 'Bearer my_secret_jwt_123456', type: 'str' },
+    { name: 'note', value: 'key=gsk_supersecretkey999', type: 'str' },
+  ];
+  for (let i = 0; i < 30; i += 1) {
+    rawVars.push({ name: `item_${i}`, value: `val_${i}_${'x'.repeat(200)}`, type: 'str' });
+  }
+
+  const formatted = formatDapVariables(rawVars, redactSecrets, 20);
+  assert.equal(Object.keys(formatted).length, 20);
+  assert.equal(formatted.scores, '[10, -5, -8] (list)');
+  assert.equal(formatted.api_key, '[REDACTED]');
+  assert.equal(formatted.auth_header, '[REDACTED]');
+  assert.ok(!formatted.note.includes('gsk_supersecretkey999'));
+  assert.ok(formatted.note.includes('[REDACTED]'));
+
+  const oversized = {
+    session_name: 'Python Debug',
+    line: 4,
+    stack_frames: Array.from({ length: 8 }, (_, idx) => ({
+      name: `fn_${idx}`,
+      file: 'app/main.py',
+      line: idx + 1,
+    })),
+    variables: Object.fromEntries(
+      Array.from({ length: 20 }, (_, idx) => [`v_${idx}`, 'a'.repeat(300)])
+    ),
+  };
+  const capped = capDebugRuntimeState(oversized, 3072);
+  assert.ok(Buffer.byteLength(JSON.stringify(capped), 'utf8') <= 3072);
+});
+
+test('MockMentorService & Sidebar support mistake profile, DAP runtime state, and Strict Mentor Learn-Review gate', async () => {
+  const mockSvc = new MockMentorService(1);
+  const client = new MentorApiClient(() => ({ useMockMode: true, backendBaseUrl: 'http://localhost:8000' }), mockSvc);
+
+  const dapState = {
+    session_name: 'Python Debugger',
+    stopped_reason: 'breakpoint',
+    file_path: 'test_loop.py',
+    line: 4,
+    variables: { arr: '[10, 20, 30] (list)', i: '3 (int)' },
+  };
+
+  const res = await client.analyzeDebug({
+    request_id: '550e8400-e29b-41d4-a716-446655440701',
+    session_id: null,
+    message: 'Hàm sum_elements bị IndexError',
+    code: 'def sum_elements(arr):\n    for i in range(len(arr) + 1):\n        total += arr[i]\n    return total',
+    language: 'python',
+    selected_level: 'SOLUTION',
+    diagnostics: [],
+    terminal_log: 'IndexError: list index out of range',
+    file_context: { relative_path: 'test_loop.py', scope_mode: 'SELECTION', start_line: 1, end_line: 4, document_version: 1 },
+    debug_runtime_state: dapState,
+    user_hypothesis: 'Mình nghĩ i bị lặp thừa 1 lần so với len(arr).',
+  });
+
+  assert.equal(res.error_category, 'RUNTIME');
+  assert.ok(res.hypothesis_feedback?.includes('Giả thuyết của bạn'));
+  assert.equal(res.agent_trace?.analyzer_mode, 'mock');
+
+  const profile = await client.getMistakeProfile(5);
+  assert.equal(profile.mistakes.length, 1);
+  assert.equal(profile.mistakes[0].error_category, 'RUNTIME');
+  assert.equal(profile.mistakes[0].count, 1);
+
+  const { MentorSidebarProvider } = loadTsModule('src/providers/MentorSidebarProvider.ts', {
+    vscode: createVscodeMock(),
+  });
+  const posted = [];
+  const fakeDebugContext = {
+    getLatestState: () => dapState,
+    captureActiveSession: async () => dapState,
+    clear: () => {},
+  };
+  const provider = new MentorSidebarProvider(
+    {
+      collect: () => ({
+        ok: true,
+        data: {
+          code: 'print(arr[i])',
+          language: 'python',
+          diagnostics: [],
+          file_context: { relative_path: 'test_loop.py', scope_mode: 'SELECTION', start_line: 1, end_line: 2, document_version: 1 },
+          selectionRange: null,
+        },
+      }),
+      getPreview: () => null,
+    },
+    client,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    fakeDebugContext
+  );
+  provider.view = {
+    webview: {
+      postMessage: async (msg) => {
+        posted.push(msg);
+        return true;
+      },
+    },
+  };
+
+  await provider.handleWebviewMessage({ command: 'toggleStrictMentor', enabled: true });
+  await provider.handleWebviewMessage({
+    command: 'sendMessage',
+    message: 'Sửa giúp mình',
+    selectedLevel: 'SOLUTION',
+    userHypothesis: 'Chỉ số i chạy đến đúng len(arr)',
+  });
+  const stateSyncs = posted.filter((m) => m.type === 'stateSync');
+  const latestSync = stateSyncs.at(-1)?.state;
+  assert.equal(latestSync?.strictMentorMode, true);
+  assert.equal(latestSync?.debugCapture?.line, 4);
+  assert.ok(latestSync?.messages.some((m) => m.role === 'assistant' && m.hypothesisFeedback));
 });

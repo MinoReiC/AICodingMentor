@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 import uuid
 import httpx
@@ -129,6 +130,66 @@ async def ingest_document(
     file: UploadFile,
     request_id: str,
 ) -> dict:
+    existing_doc: dict | None = None
+    candidate_name = Path(file.filename or "document.pdf").name
+    if scope == "USER" and user_id:
+        user_docs = db.list_rag_documents(scope="USER", user_id=user_id)
+        existing_doc = next(
+            (doc for doc in user_docs if str(doc.get("file_name") or "").strip().lower() == candidate_name.lower()),
+            None,
+        )
+
+    if existing_doc is not None:
+        document_id = existing_doc["document_id"]
+        old_path = Path(existing_doc["storage_path"])
+        file_name, file_type, size_bytes, new_path = await _validate_and_save_file(
+            file,
+            document_id,
+            preserve_existing=True,
+        )
+        new_hash = hashlib.sha256(new_path.read_bytes()).hexdigest()
+        old_hash = (
+            hashlib.sha256(old_path.read_bytes()).hexdigest()
+            if old_path.exists()
+            else None
+        )
+        if old_hash == new_hash and existing_doc.get("status") == "SUCCESS":
+            new_path.unlink(missing_ok=True)
+            db.log_audit(request_id, "rag_ingest_user_unchanged", 200, None)
+            return existing_doc
+
+        status, chunk_count, error_msg = await _dispatch_ingest_to_module3(
+            document_id=document_id,
+            scope=scope,
+            user_id=user_id,
+            file_name=file_name,
+            file_type=file_type,
+            file_path=new_path,
+        )
+        if status == "SUCCESS":
+            updated = db.update_rag_document(
+                document_id,
+                status=status,
+                chunk_count=chunk_count,
+                error_message=None,
+                file_name=file_name,
+                file_type=file_type,
+                file_size_bytes=size_bytes,
+                storage_path=str(new_path),
+            )
+            if old_path.exists() and old_path != new_path:
+                old_path.unlink(missing_ok=True)
+        else:
+            if new_path.exists():
+                new_path.unlink(missing_ok=True)
+            updated = db.update_rag_document(
+                document_id,
+                status="FAILED",
+                error_message=error_msg,
+            )
+        db.log_audit(request_id, "rag_update_user", 200 if status == "SUCCESS" else 502, None if status == "SUCCESS" else "INGEST_FAILED")
+        return updated
+
     document_id = str(uuid.uuid4())
     file_name, file_type, size_bytes, file_path = await _validate_and_save_file(file, document_id)
 

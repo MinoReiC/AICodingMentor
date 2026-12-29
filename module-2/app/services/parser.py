@@ -63,14 +63,47 @@ def _parse_terminal_error(terminal_log: str | None) -> ParsedError | None:
     )
 
 
+IGNORED_DIAGNOSTIC_SOURCES = {"cspell", "spellright", "typos", "streetsidesoftware"}
+
+
+def filter_diagnostics_for_scope(
+    diagnostics: list[DiagnosticItem],
+    file_context: FileContext | None = None,
+) -> list[DiagnosticItem]:
+    """Filter IDE diagnostics to relevant code severities and active SELECTION bounds."""
+    relevant = [
+        d
+        for d in diagnostics
+        if (d.source or "").strip().lower() not in IGNORED_DIAGNOSTIC_SOURCES
+        and d.severity.lower() in {"error", "warning"}
+    ]
+    if not file_context or file_context.scope_mode != "SELECTION":
+        return relevant
+
+    scope_start = file_context.start_line or 1
+    scope_end = file_context.end_line or scope_start
+    scoped: list[DiagnosticItem] = []
+    for diag in relevant:
+        diag_start = diag.start_line or diag.line
+        if diag_start is None:
+            scoped.append(diag)
+            continue
+        diag_end = max(diag_start, diag.end_line or diag_start)
+        if diag_end >= scope_start and diag_start <= scope_end:
+            scoped.append(diag)
+    return scoped
+
+
 def parse_error_context(
     language: str,
     diagnostics: list[DiagnosticItem],
     terminal_log: str | None,
+    file_context: FileContext | None = None,
 ) -> ParsedError:
     terminal_error = _parse_terminal_error(terminal_log)
-    error_diags = [d for d in diagnostics if d.severity.lower() == "error"]
-    target_diag = error_diags[0] if error_diags else (diagnostics[0] if diagnostics else None)
+    code_diags = filter_diagnostics_for_scope(diagnostics, file_context)
+    error_diags = [d for d in code_diags if d.severity.lower() == "error"]
+    target_diag = error_diags[0] if error_diags else (code_diags[0] if code_diags else None)
 
     if target_diag:
         message = target_diag.message.strip()
@@ -124,6 +157,13 @@ def extract_code_window(
     base_offset = file_context.start_line if (file_context and file_context.start_line) else 1
     lines = code.splitlines()
     total = len(lines)
+
+    if (
+        file_context
+        and file_context.scope_mode == "ACTIVE_FILE"
+        and total <= 300
+    ):
+        return code, base_offset
 
     if error_line is not None and base_offset <= error_line < base_offset + total:
         rel_idx = error_line - base_offset

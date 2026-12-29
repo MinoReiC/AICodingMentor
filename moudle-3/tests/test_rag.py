@@ -4,7 +4,14 @@ import unittest
 import fitz
 from docx import Document
 
-from app.rag import RagService, build_scope_filter, chunk_text, extract_document_text, stable_chunk_id
+from app.rag import (
+    RagService,
+    _chunk_page_with_sections,
+    build_scope_filter,
+    chunk_text,
+    extract_document_text,
+    stable_chunk_id,
+)
 
 
 class RagUtilityTests(unittest.TestCase):
@@ -164,6 +171,46 @@ class RagUtilityTests(unittest.TestCase):
         )
         user_chunks = [r for r in results if r["metadata"].get("scope") == "USER"]
         self.assertGreaterEqual(len(user_chunks), 2)
+
+    def test_chunk_page_with_sections_and_overview_preserves_reading_order(self):
+        chunks = _chunk_page_with_sections(
+            "# Muc 1: Giam gia VIP\nKhach VIP giam 10% cho don hop le.\n\n## Muc 2: Don huy\nDon huy tra ve 0 VND.\n",
+            chunk_size=45,
+            chunk_overlap=0,
+        )
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertIn("Giam gia VIP", chunks[0]["section_title"])
+        self.assertIn("Don huy", chunks[-1]["section_title"])
+        self.assertEqual([c["chunk_index"] for c in chunks], list(range(len(chunks))))
+
+        class FakeOverviewCollection:
+            def get(self, **_kwargs):
+                return {
+                    "ids": ["u2", "u1", "u0"],
+                    "documents": [
+                        "Phan 2: Ngoai le don huy tra 0 VND.",
+                        "Phan 1b: Gioi han toi da 30%.",
+                        "Phan 1a: Giam gia VIP co ban.",
+                    ],
+                    "metadatas": [
+                        {"document_id": "doc-vip", "file_name": "srs.md", "page": 2, "chunk_index": 0, "section_title": "Muc 2: Don huy"},
+                        {"document_id": "doc-vip", "file_name": "srs.md", "page": 1, "chunk_index": 1, "section_title": "Muc 1: Giam gia"},
+                        {"document_id": "doc-vip", "file_name": "srs.md", "page": 1, "chunk_index": 0, "section_title": "Muc 1: Giam gia"},
+                    ],
+                }
+
+        service = RagService()
+        service._ready = True
+        service._collection = FakeOverviewCollection()
+
+        overview = service.get_user_document_overview(
+            user_id="user-1",
+            selected_document_ids=["doc-vip"],
+            exclude_chunk_ids={"u0"},
+            max_chars=500,
+        )
+        self.assertEqual([item["chunk_id"] for item in overview], ["u1", "u2"])
+        self.assertEqual(overview[0]["metadata"]["section_title"], "Muc 1: Giam gia")
 
 
 if __name__ == "__main__":

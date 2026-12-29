@@ -23,8 +23,24 @@ CREATE TABLE IF NOT EXISTS debug_requests (
     selected_level VARCHAR(30) NOT NULL CHECK (selected_level IN ('BASIC_HINT', 'DETAILED_EXPLANATION', 'SOLUTION')),
     diagnostics JSONB NOT NULL DEFAULT '[]'::jsonb,
     terminal_log TEXT,
+    error_category VARCHAR(50),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE debug_requests ADD COLUMN IF NOT EXISTS error_category VARCHAR(50);
+
+CREATE TABLE IF NOT EXISTS user_mistake_stats (
+    client_id VARCHAR(120) NOT NULL,
+    language VARCHAR(50) NOT NULL DEFAULT 'plaintext',
+    error_category VARCHAR(50) NOT NULL,
+    occurrence_count INT NOT NULL DEFAULT 1,
+    last_error_type VARCHAR(120),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (client_id, language, error_category)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_mistake_stats_client_count
+    ON user_mistake_stats(client_id, occurrence_count DESC, last_seen_at DESC);
 
 CREATE TABLE IF NOT EXISTS debug_responses (
     response_id UUID PRIMARY KEY,
