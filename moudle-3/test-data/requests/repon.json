@@ -1,0 +1,39 @@
+{
+  "request_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "session_id": "98a7b6c5-4d3e-41f0-a1b2-c3d4e5f60708",
+  "user_id": null,
+  "use_user_docs": false,
+  "message": "Tại sao gọi API trả về 500 và báo KeyError ở hàm parse_user?",
+  "code_snippet": "def parse_user(payload: dict):\n    role = payload[\"profile\"][\"role\"]\n    return {\"role\": role, \"active\": True}",
+  "relative_path": "src/services/user_service.py",
+  "line_offset": 40,
+  "language": "python",
+  "hint_level": "Level 2",
+  "parsed_error": {
+    "error_category": "RUNTIME",
+    "error_type": "KeyError",
+    "error_message": "'profile'",
+    "error_line": 41
+  },
+  "raw_diagnostics": [],
+  "terminal_log": "Traceback (most recent call last):\n  File \"src/services/user_service.py\", line 41, in parse_user\n    role = payload[\"profile\"][\"role\"]\nKeyError: 'profile'",
+  "conversation_history": [
+    {
+      "role": "user",
+      "content": "Endpoint /api/v1/users/me đang bị lỗi khi user chưa cập nhật profile."
+    },
+    {
+      "role": "assistant",
+      "content": "Hãy kiểm tra cấu trúc dữ liệu `payload` truyền vào `parse_user` có chắc chắn chứa key `profile` không."
+    }
+  ],
+  "execution_trace": {
+    "function": "parse_user",
+    "locals": {
+      "payload": {
+        "id": 102,
+        "username": "khai_nt"
+      }
+    }
+  }
+}

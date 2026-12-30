@@ -1,0 +1,2 @@
+rule_id,description
+R01,Unsupported CSV file used to verify INVALID_FILE_TYPE error on upload

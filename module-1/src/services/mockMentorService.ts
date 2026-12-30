@@ -3,11 +3,13 @@ import {
   AnalyzeDebugRequest,
   DebugAnalyzeResponse,
   DiagnosticItem,
+  DocumentListResponse,
   ReferenceItem,
   SessionDetailResponse,
   SessionHistoryMessage,
   SessionListResponse,
   SessionSummary,
+  UserDocumentItem,
 } from '../types/contract';
 
 type IssueKind =
@@ -59,9 +61,49 @@ const DEFAULT_MOCK_DELAY_MS = 800;
 export class MockMentorService {
   private readonly delayMs: number;
   private readonly sessions = new Map<string, StoredMockSession>();
+  private readonly documents = new Map<string, UserDocumentItem>();
 
   constructor(delayMs: number = DEFAULT_MOCK_DELAY_MS) {
     this.delayMs = delayMs;
+  }
+
+  public async listDocuments(): Promise<DocumentListResponse> {
+    return {
+      documents: Array.from(this.documents.values()).sort((a, b) =>
+        b.updated_at.localeCompare(a.updated_at)
+      ),
+    };
+  }
+
+  public async uploadDocument(
+    fileName: string,
+    content: Uint8Array
+  ): Promise<UserDocumentItem> {
+    const cleanName = fileName.split(/[\\/]/).pop() || 'document.txt';
+    const ext = cleanName.split('.').pop()?.toLowerCase() ?? '';
+    if (!['pdf', 'docx', 'txt', 'md'].includes(ext)) {
+      throw new Error('Chỉ chấp nhận tệp định dạng .pdf, .docx, .md hoặc .txt.');
+    }
+    const now = new Date().toISOString();
+    const doc: UserDocumentItem = {
+      document_id: randomUUID(),
+      scope: 'USER',
+      user_id: 'mock-client',
+      file_name: cleanName,
+      file_type: ext as UserDocumentItem['file_type'],
+      file_size_bytes: content.byteLength,
+      status: 'SUCCESS',
+      chunk_count: Math.max(2, Math.min(30, Math.ceil(content.byteLength / 800))),
+      error_message: null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.documents.set(doc.document_id, doc);
+    return doc;
+  }
+
+  public async deleteDocument(documentId: string): Promise<boolean> {
+    return this.documents.delete(documentId);
   }
 
   public async analyze(
@@ -71,12 +113,75 @@ export class MockMentorService {
     await this.sleep(this.delayMs, signal);
 
     const sessionId = request.session_id ?? randomUUID();
+    const requestedIds = request.selected_document_ids ?? [];
+    const wantsBusinessDocs =
+      request.analysis_mode === 'BUSINESS_DOCS' ||
+      requestedIds.length > 0 ||
+      (request.analysis_mode === 'AUTO' &&
+        /tài liệu|nghiệp vụ|business|quy định|quy tắc|spec|srs/i.test(request.message));
+
+    let usedDocItems: UserDocumentItem[] = [];
+    if (request.analysis_mode !== 'STANDARD' && request.use_user_docs !== false && wantsBusinessDocs) {
+      if (requestedIds.length > 0) {
+        usedDocItems = requestedIds
+          .map((id) => this.documents.get(id))
+          .filter((d): d is UserDocumentItem => Boolean(d && d.status === 'SUCCESS'));
+        if (usedDocItems.length !== requestedIds.length) {
+          return {
+            request_id: request.request_id,
+            session_id: sessionId,
+            status: 'error',
+            level: request.selected_level,
+            answer: '',
+            suggested_code: null,
+            references: [],
+            error: {
+              code: 'USER_DOC_INVALID',
+              message: 'Tài liệu cá nhân được chọn không tồn tại hoặc không hợp lệ.',
+            },
+          };
+        }
+      } else {
+        usedDocItems = Array.from(this.documents.values()).filter(
+          (d) => d.status === 'SUCCESS'
+        );
+        if (usedDocItems.length === 0) {
+          return {
+            request_id: request.request_id,
+            session_id: sessionId,
+            status: 'error',
+            level: request.selected_level,
+            answer: '',
+            suggested_code: null,
+            references: [],
+            error: {
+              code: 'USER_DOCS_REQUIRED',
+              message:
+                'Chưa có tài liệu cá nhân RAG hợp lệ nào để kiểm tra theo nghiệp vụ. Hãy tải tài liệu lên trong mục Tài liệu trước khi gửi.',
+            },
+          };
+        }
+      }
+    }
+
+    const resolvedMode = usedDocItems.length > 0 ? 'BUSINESS_DOCS' : 'STANDARD';
     const insight = this.inspectContext(request);
-    const references = this.buildReferences(
-      request.language,
-      insight.kind,
-      insight.isPythonTraceback
-    );
+    const references =
+      usedDocItems.length > 0
+        ? [
+            ...usedDocItems.map((d) => ({
+              title: d.file_name,
+              source: `${d.file_name}#page=1`,
+              programming_language: 'plaintext',
+            })),
+            ...this.buildReferences(request.language, insight.kind, insight.isPythonTraceback),
+          ]
+        : this.buildReferences(request.language, insight.kind, insight.isPythonTraceback);
+    const usedNames = usedDocItems.map((d) => d.file_name);
+    const businessNote =
+      usedNames.length > 0
+        ? `\n\n*(Đã đối chiếu theo tài liệu cá nhân/nghiệp vụ: **${usedNames.join(', ')}**)*`
+        : '';
 
     let response: DebugAnalyzeResponse;
     if (request.selected_level === 'BASIC_HINT') {
@@ -85,9 +190,11 @@ export class MockMentorService {
         session_id: sessionId,
         status: 'success',
         level: 'BASIC_HINT',
-        answer: this.buildBasicHint(request, insight),
+        answer: this.buildBasicHint(request, insight) + businessNote,
         suggested_code: null,
-        references: [],
+        references: usedNames.length > 0 ? references.slice(0, usedNames.length) : [],
+        analysis_mode: resolvedMode,
+        used_user_docs: usedNames,
         error: null,
       };
     } else if (request.selected_level === 'DETAILED_EXPLANATION') {
@@ -96,9 +203,11 @@ export class MockMentorService {
         session_id: sessionId,
         status: 'success',
         level: 'DETAILED_EXPLANATION',
-        answer: this.buildDetailedExplanation(request, insight),
+        answer: this.buildDetailedExplanation(request, insight) + businessNote,
         suggested_code: null,
         references,
+        analysis_mode: resolvedMode,
+        used_user_docs: usedNames,
         error: null,
       };
     } else {
@@ -107,9 +216,11 @@ export class MockMentorService {
         session_id: sessionId,
         status: 'success',
         level: 'SOLUTION',
-        answer: this.buildSolutionExplanation(request, insight),
+        answer: this.buildSolutionExplanation(request, insight) + businessNote,
         suggested_code: this.buildSuggestedCode(request, insight),
         references,
+        analysis_mode: resolvedMode,
+        used_user_docs: usedNames,
         error: null,
       };
     }

@@ -1,11 +1,18 @@
 CREATE TABLE IF NOT EXISTS debug_sessions (
     session_id UUID PRIMARY KEY,
+    client_id VARCHAR(36) NOT NULL DEFAULT '',
     title VARCHAR(255) NOT NULL,
     language VARCHAR(50) NOT NULL DEFAULT 'plaintext',
     status VARCHAR(20) NOT NULL DEFAULT 'active',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE debug_sessions
+    ADD COLUMN IF NOT EXISTS client_id VARCHAR(36) NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_debug_sessions_client_updated
+    ON debug_sessions (client_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS debug_requests (
     request_id UUID PRIMARY KEY,
@@ -57,7 +64,7 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     scope VARCHAR(10) NOT NULL CHECK (scope IN ('USER', 'GLOBAL')),
     user_id VARCHAR(100),
     file_name VARCHAR(255) NOT NULL,
-    file_type VARCHAR(10) NOT NULL CHECK (file_type IN ('pdf', 'docx')),
+    file_type VARCHAR(10) NOT NULL CHECK (file_type IN ('pdf', 'docx', 'txt', 'md')),
     file_size_bytes BIGINT NOT NULL,
     storage_path TEXT NOT NULL,
     status VARCHAR(20) NOT NULL CHECK (status IN ('PROCESSING', 'SUCCESS', 'FAILED')),
@@ -66,6 +73,9 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE rag_documents DROP CONSTRAINT IF EXISTS rag_documents_file_type_check;
+ALTER TABLE rag_documents ADD CONSTRAINT rag_documents_file_type_check CHECK (file_type IN ('pdf', 'docx', 'txt', 'md'));
 
 CREATE INDEX IF NOT EXISTS idx_rag_documents_user_scope
     ON rag_documents (scope, user_id, created_at DESC);

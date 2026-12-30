@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query
 from app.config import settings
 from app.database import db
 from app.exceptions import AppException
-from app.security import verify_optional_access_token
+from app.security import require_client_id, verify_optional_access_token
 
 router = APIRouter(
     prefix="/api/v1/sessions",
@@ -16,8 +16,9 @@ router = APIRouter(
 def list_sessions(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    client_id: str = Depends(require_client_id),
 ) -> dict:
-    items = db.list_sessions(limit=limit, offset=offset)
+    items = db.list_sessions(client_id=client_id, limit=limit, offset=offset)
     return {
         "sessions": items,
         "history_enabled": settings.enable_history_storage,
@@ -25,16 +26,22 @@ def list_sessions(
 
 
 @router.get("/{session_id}")
-def get_session(session_id: UUID) -> dict:
-    detail = db.get_session_detail(str(session_id))
+def get_session(
+    session_id: UUID,
+    client_id: str = Depends(require_client_id),
+) -> dict:
+    detail = db.get_session_detail(str(session_id), client_id)
     if not detail:
         raise AppException(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên debugging được yêu cầu.")
     return detail
 
 
 @router.delete("/{session_id}")
-def delete_session(session_id: UUID) -> dict:
-    deleted = db.delete_session(str(session_id))
+def delete_session(
+    session_id: UUID,
+    client_id: str = Depends(require_client_id),
+) -> dict:
+    deleted = db.delete_session(str(session_id), client_id)
     if not deleted:
         raise AppException(404, "SESSION_NOT_FOUND", "Không tìm thấy phiên debugging để xóa.")
     return {

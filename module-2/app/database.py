@@ -1,7 +1,10 @@
 import json
+import logging
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import RLock
+from time import monotonic
 from typing import Any
 
 import psycopg
@@ -9,14 +12,24 @@ from psycopg.rows import dict_row
 
 from app.config import settings
 
+logger = logging.getLogger(__name__)
+MEMORY_SESSION_TTL_SECONDS = 30 * 60
+MAX_MEMORY_TURNS = 5
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class SessionOwnershipError(RuntimeError):
+    pass
+
+
 class DatabaseManager:
     def __init__(self) -> None:
         self.backend_type: str = "uninitialized"
+        self._memory_lock = RLock()
+        self._memory_sessions: dict[tuple[str, str], dict[str, Any]] = {}
         self._init_storage()
 
     def _init_storage(self) -> None:
@@ -27,9 +40,12 @@ class DatabaseManager:
                     cur.execute(sql_path.read_text(encoding="utf-8"))
                 conn.commit()
             self.backend_type = "postgresql"
-        except Exception:
+        except Exception as error:
             self._init_sqlite()
             self.backend_type = "sqlite-fallback"
+            logger.warning("postgres_unavailable_using_sqlite failure_type=%s", type(error).__name__)
+        if settings.history_retention_days > 0:
+            self.prune_expired_sessions(settings.history_retention_days)
 
     def _init_sqlite(self) -> None:
         with sqlite3.connect(settings.sqlite_fallback_path) as conn:
@@ -38,6 +54,7 @@ class DatabaseManager:
                 '''
                 CREATE TABLE IF NOT EXISTS debug_sessions (
                     session_id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     language TEXT NOT NULL DEFAULT 'plaintext',
                     status TEXT NOT NULL DEFAULT 'active',
@@ -98,6 +115,9 @@ class DatabaseManager:
                 );
                 '''
             )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(debug_sessions)")}
+            if "client_id" not in columns:
+                conn.execute("ALTER TABLE debug_sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     def _pg_conn(self):
@@ -108,6 +128,39 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
+
+    def _prune_memory_sessions(self) -> None:
+        now = monotonic()
+        expired = [
+            key
+            for key, session in self._memory_sessions.items()
+            if session["expires_at"] <= now
+        ]
+        for key in expired:
+            del self._memory_sessions[key]
+
+    def session_owner(self, session_id: str) -> str | None:
+        if not settings.enable_history_storage:
+            with self._memory_lock:
+                self._prune_memory_sessions()
+                owners = [client for (client, stored_id) in self._memory_sessions if stored_id == session_id]
+                return owners[0] if owners else None
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT client_id FROM debug_sessions WHERE session_id = %s", (session_id,))
+                        row = cur.fetchone()
+                return row["client_id"] if row else None
+            with self._sq_conn() as conn:
+                row = conn.execute(
+                    "SELECT client_id FROM debug_sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                return row["client_id"] if row else None
+        except Exception as error:
+            logger.error("session_owner_lookup_failed failure_type=%s", type(error).__name__)
+            return None
 
     def log_audit(self, request_id: str | None, service_stage: str, http_status: int, error_code: str | None = None) -> None:
         now = utc_now_iso()
@@ -127,37 +180,58 @@ class DatabaseManager:
                         (request_id, service_stage, http_status, error_code, now),
                     )
                     conn.commit()
-        except Exception:
-            pass
+        except Exception as error:
+            logger.error("audit_write_failed failure_type=%s", type(error).__name__)
 
-    def get_recent_messages(self, session_id: str, limit: int = 5) -> list[dict[str, Any]]:
+    def get_recent_messages(
+        self,
+        session_id: str,
+        client_id: str,
+        limit: int = MAX_MEMORY_TURNS,
+    ) -> list[dict[str, Any]]:
         if not settings.enable_history_storage:
-            return []
+            with self._memory_lock:
+                self._prune_memory_sessions()
+                session = self._memory_sessions.get((client_id, session_id))
+                if not session:
+                    return []
+                session["expires_at"] = monotonic() + MEMORY_SESSION_TTL_SECONDS
+                return list(session["messages"])[-limit * 2 :]
         try:
             if self.backend_type == "postgresql":
                 with self._pg_conn() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "SELECT role, content, level FROM conversation_messages WHERE session_id = %s ORDER BY created_at DESC LIMIT %s",
-                            (session_id, limit),
+                            """SELECT m.role, m.content, m.level
+                               FROM conversation_messages m
+                               JOIN debug_sessions s ON s.session_id = m.session_id
+                               WHERE m.session_id = %s AND s.client_id = %s
+                               ORDER BY m.created_at DESC LIMIT %s""",
+                            (session_id, client_id, limit * 2),
                         )
                         rows = cur.fetchall()
             else:
                 with self._sq_conn() as conn:
                     cur = conn.execute(
-                        "SELECT role, content, level FROM conversation_messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
-                        (session_id, limit),
+                        """SELECT m.role, m.content, m.level
+                           FROM conversation_messages m
+                           JOIN debug_sessions s ON s.session_id = m.session_id
+                           WHERE m.session_id = ? AND s.client_id = ?
+                           ORDER BY m.created_at DESC LIMIT ?""",
+                        (session_id, client_id, limit * 2),
                     )
                     rows = [dict(r) for r in cur.fetchall()]
             rows.reverse()
             return rows
-        except Exception:
+        except Exception as error:
+            logger.error("history_read_failed failure_type=%s", type(error).__name__)
             return []
 
     def save_debug_turn(
         self,
         *,
         session_id: str,
+        client_id: str,
         title: str,
         language: str,
         request_id: str,
@@ -175,12 +249,48 @@ class DatabaseManager:
         assistant_msg_id: str,
         hint_level: str,
     ) -> None:
+        prompt_text = user_message.strip() or f"[{selected_level}] Phân tích đoạn mã ({language})"
         if not settings.enable_history_storage:
+            now = utc_now_iso()
+            with self._memory_lock:
+                self._prune_memory_sessions()
+                other_owner = next(
+                    (
+                        owner
+                        for owner, stored_id in self._memory_sessions
+                        if stored_id == session_id and owner != client_id
+                    ),
+                    None,
+                )
+                if other_owner:
+                    raise SessionOwnershipError("Session belongs to another client.")
+                key = (client_id, session_id)
+                session = self._memory_sessions.get(key)
+                if session is None:
+                    session = {
+                        "session_id": session_id,
+                        "client_id": client_id,
+                        "title": title[:250],
+                        "language": language,
+                        "status": "active",
+                        "created_at": now,
+                        "updated_at": now,
+                        "messages": [],
+                    }
+                    self._memory_sessions[key] = session
+                session["updated_at"] = now
+                session["expires_at"] = monotonic() + MEMORY_SESSION_TTL_SECONDS
+                session["messages"].extend(
+                    [
+                        {"role": "user", "level": hint_level, "content": prompt_text, "created_at": now},
+                        {"role": "assistant", "level": hint_level, "content": answer, "created_at": now},
+                    ]
+                )
+                session["messages"] = session["messages"][-MAX_MEMORY_TURNS * 2 :]
             return
         now = utc_now_iso()
         diag_str = json.dumps(diagnostics, ensure_ascii=False)
         refs_str = json.dumps(references, ensure_ascii=False)
-        prompt_text = user_message.strip() or f"[{selected_level}] Phân tích đoạn mã ({language})"
 
         try:
             if self.backend_type == "postgresql":
@@ -188,12 +298,15 @@ class DatabaseManager:
                     with conn.cursor() as cur:
                         cur.execute(
                             '''
-                            INSERT INTO debug_sessions (session_id, title, language, status, created_at, updated_at)
-                            VALUES (%s, %s, %s, 'active', %s, %s)
+                            INSERT INTO debug_sessions (session_id, client_id, title, language, status, created_at, updated_at)
+                            VALUES (%s, %s, %s, %s, 'active', %s, %s)
                             ON CONFLICT (session_id) DO UPDATE SET updated_at = EXCLUDED.updated_at
+                            WHERE debug_sessions.client_id = EXCLUDED.client_id
                             ''',
-                            (session_id, title[:250], language, now, now),
+                            (session_id, client_id, title[:250], language, now, now),
                         )
+                        if cur.rowcount != 1:
+                            raise SessionOwnershipError("Session belongs to another client.")
                         cur.execute(
                             '''
                             INSERT INTO debug_requests (request_id, session_id, message, code_snippet, language, selected_level, diagnostics, terminal_log, created_at)
@@ -220,14 +333,17 @@ class DatabaseManager:
                     conn.commit()
             else:
                 with self._sq_conn() as conn:
-                    conn.execute(
+                    cursor = conn.execute(
                         '''
-                        INSERT INTO debug_sessions (session_id, title, language, status, created_at, updated_at)
-                        VALUES (?, ?, ?, 'active', ?, ?)
+                        INSERT INTO debug_sessions (session_id, client_id, title, language, status, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 'active', ?, ?)
                         ON CONFLICT(session_id) DO UPDATE SET updated_at = excluded.updated_at
+                        WHERE debug_sessions.client_id = excluded.client_id
                         ''',
-                        (session_id, title[:250], language, now, now),
+                        (session_id, client_id, title[:250], language, now, now),
                     )
+                    if cursor.rowcount != 1:
+                        raise SessionOwnershipError("Session belongs to another client.")
                     conn.execute(
                         '''
                         INSERT OR IGNORE INTO debug_requests (request_id, session_id, message, code_snippet, language, selected_level, diagnostics, terminal_log, created_at)
@@ -251,18 +367,25 @@ class DatabaseManager:
                         (assistant_msg_id, session_id, hint_level, answer, now),
                     )
                     conn.commit()
-        except Exception:
-            pass
+        except SessionOwnershipError:
+            raise
+        except Exception as error:
+            logger.error("history_write_failed request_id=%s failure_type=%s", request_id, type(error).__name__)
 
-    def list_sessions(self, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
+    def list_sessions(
+        self,
+        client_id: str,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
         if not settings.enable_history_storage:
             return []
         if self.backend_type == "postgresql":
             with self._pg_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT session_id::text, title, language, status, created_at, updated_at FROM debug_sessions ORDER BY updated_at DESC LIMIT %s OFFSET %s",
-                        (limit, offset),
+                        "SELECT session_id::text, title, language, status, created_at, updated_at FROM debug_sessions WHERE client_id = %s ORDER BY updated_at DESC LIMIT %s OFFSET %s",
+                        (client_id, limit, offset),
                     )
                     rows = cur.fetchall()
             for r in rows:
@@ -271,20 +394,20 @@ class DatabaseManager:
             return rows
         with self._sq_conn() as conn:
             cur = conn.execute(
-                "SELECT session_id, title, language, status, created_at, updated_at FROM debug_sessions ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-                (limit, offset),
+                "SELECT session_id, title, language, status, created_at, updated_at FROM debug_sessions WHERE client_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                (client_id, limit, offset),
             )
             return [dict(r) for r in cur.fetchall()]
 
-    def get_session_detail(self, session_id: str) -> dict[str, Any] | None:
+    def get_session_detail(self, session_id: str, client_id: str) -> dict[str, Any] | None:
         if not settings.enable_history_storage:
             return None
         if self.backend_type == "postgresql":
             with self._pg_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT session_id::text, title, language, status, created_at, updated_at FROM debug_sessions WHERE session_id = %s",
-                        (session_id,),
+                        "SELECT session_id::text, title, language, status, created_at, updated_at FROM debug_sessions WHERE session_id = %s AND client_id = %s",
+                        (session_id, client_id),
                     )
                     sess = cur.fetchone()
                     if not sess:
@@ -302,8 +425,8 @@ class DatabaseManager:
             return sess
         with self._sq_conn() as conn:
             cur = conn.execute(
-                "SELECT session_id, title, language, status, created_at, updated_at FROM debug_sessions WHERE session_id = ?",
-                (session_id,),
+                "SELECT session_id, title, language, status, created_at, updated_at FROM debug_sessions WHERE session_id = ? AND client_id = ?",
+                (session_id, client_id),
             )
             row = cur.fetchone()
             if not row:
@@ -316,18 +439,26 @@ class DatabaseManager:
             sess["messages"] = [dict(m) for m in m_cur.fetchall()]
             return sess
 
-    def delete_session(self, session_id: str) -> bool:
+    def delete_session(self, session_id: str, client_id: str) -> bool:
         if not settings.enable_history_storage:
-            return False
+            with self._memory_lock:
+                self._prune_memory_sessions()
+                return self._memory_sessions.pop((client_id, session_id), None) is not None
         if self.backend_type == "postgresql":
             with self._pg_conn() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("DELETE FROM debug_sessions WHERE session_id = %s", (session_id,))
+                    cur.execute(
+                        "DELETE FROM debug_sessions WHERE session_id = %s AND client_id = %s",
+                        (session_id, client_id),
+                    )
                     deleted = cur.rowcount > 0
                 conn.commit()
             return deleted
         with self._sq_conn() as conn:
-            cur = conn.execute("DELETE FROM debug_sessions WHERE session_id = ?", (session_id,))
+            cur = conn.execute(
+                "DELETE FROM debug_sessions WHERE session_id = ? AND client_id = ?",
+                (session_id, client_id),
+            )
             conn.commit()
             return cur.rowcount > 0
 
@@ -483,6 +614,32 @@ class DatabaseManager:
                     "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE scope = 'GLOBAL' ORDER BY created_at DESC"
                 )
             return [dict(r) for r in cur.fetchall()]
+
+    def prune_expired_sessions(self, retention_days: int) -> int:
+        if retention_days <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+        try:
+            if self.backend_type == "postgresql":
+                with self._pg_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM debug_sessions WHERE updated_at < %s::timestamptz",
+                            (cutoff,),
+                        )
+                        removed = cur.rowcount or 0
+                    conn.commit()
+                return removed
+            with self._sq_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM debug_sessions WHERE updated_at < ?",
+                    (cutoff,),
+                )
+                conn.commit()
+                return cur.rowcount or 0
+        except Exception as error:
+            logger.warning("session_retention_prune_failed failure_type=%s", type(error).__name__)
+            return 0
 
     def delete_rag_document(self, document_id: str) -> bool:
         if self.backend_type == "postgresql":

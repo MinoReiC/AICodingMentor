@@ -1,10 +1,11 @@
+from contextlib import asynccontextmanager
 import uuid
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import settings
+from app.config import settings, validate_runtime_config
 from app.database import db
 from app.exceptions import (
     AppException,
@@ -12,12 +13,20 @@ from app.exceptions import (
     unhandled_exception_handler,
     validation_exception_handler,
 )
-from app.routers import admin_knowledge, debug, documents, health, sessions
+from app.routers import admin_knowledge, auth, debug, documents, health, sessions
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_runtime_config(settings)
+    yield
+
 
 app = FastAPI(
     title="Module 2 — Backend Orchestrator & Knowledge Gateway",
     version=settings.app_version,
     description="AI Coding Mentor for Guided Debugging and Error Explanation (Nhóm 3.3)",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -32,6 +41,12 @@ app.add_middleware(
 @app.middleware("http")
 async def request_guard_middleware(request: Request, call_next):
     req_id = request.headers.get("X-Request-Id") or str(uuid.uuid4())
+    try:
+        header_uuid = uuid.UUID(req_id)
+        if header_uuid.version != 4:
+            req_id = str(uuid.uuid4())
+    except (ValueError, AttributeError, TypeError):
+        req_id = str(uuid.uuid4())
     request.state.request_id = req_id
 
     if request.url.path == "/api/v1/debug/analyze" and request.method == "POST":
@@ -45,9 +60,12 @@ async def request_guard_middleware(request: Request, call_next):
                     "session_id": None,
                     "status": "error",
                     "level": None,
+                    "hint_level": None,
                     "answer": None,
                     "suggested_code": None,
                     "references": [],
+                    "confidence": None,
+                    "validation": None,
                     "error": {
                         "code": "PAYLOAD_TOO_LARGE",
                         "message": "Dung lượng payload phân tích vượt quá 100 KB.",
@@ -64,9 +82,12 @@ async def request_guard_middleware(request: Request, call_next):
                     "session_id": None,
                     "status": "error",
                     "level": None,
+                    "hint_level": None,
                     "answer": None,
                     "suggested_code": None,
                     "references": [],
+                    "confidence": None,
+                    "validation": None,
                     "error": {
                         "code": "PAYLOAD_TOO_LARGE",
                         "message": "Dung lượng payload phân tích vượt quá 100 KB.",
@@ -75,7 +96,7 @@ async def request_guard_middleware(request: Request, call_next):
             )
 
     response = await call_next(request)
-    response.headers["X-Request-Id"] = req_id
+    response.headers["X-Request-Id"] = getattr(request.state, "request_id", req_id)
     return response
 
 
@@ -84,6 +105,7 @@ app.add_exception_handler(RequestValidationError, validation_exception_handler)
 app.add_exception_handler(Exception, unhandled_exception_handler)
 
 app.include_router(health.router)
+app.include_router(auth.router)
 app.include_router(debug.router)
 app.include_router(sessions.router)
 app.include_router(documents.router)

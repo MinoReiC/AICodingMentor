@@ -1,20 +1,30 @@
+import * as http from 'http';
+import * as https from 'https';
 import {
-  AnalysisValidation,
   AnalyzeDebugRequest,
   BackendHealthStatus,
   DebugAnalyzeResponse,
+  DocumentListResponse,
   PedagogicalLevel,
   ReferenceItem,
   SessionDetailResponse,
   SessionHistoryMessage,
   SessionListResponse,
   SessionSummary,
+  UserDocumentItem,
 } from '../types/contract';
 import { MockMentorService } from './mockMentorService';
+
+export interface SimpleHttpResponse {
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+}
 
 export interface MentorClientConfig {
   useMockMode: boolean;
   backendBaseUrl: string;
+  authToken?: string;
   requestTimeoutMs?: number;
   maxCodeLines?: number;
   includeTerminalByDefault?: boolean;
@@ -22,7 +32,7 @@ export interface MentorClientConfig {
   clientId?: string;
 }
 
-export const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+export const DEFAULT_ANALYZE_TIMEOUT_MS = 30_000;
 export const HEALTH_TIMEOUT_MS = 5_000;
 export const MAX_PAYLOAD_BYTES = 102_400;
 export const DEFAULT_MAX_CODE_LINES = 300;
@@ -35,7 +45,10 @@ export type ApiErrorCode =
   | 'API_ERROR'
   | 'SESSION_NOT_FOUND'
   | 'INVALID_RESPONSE'
-  | 'PAYLOAD_TOO_LARGE';
+  | 'PAYLOAD_TOO_LARGE'
+  | 'USER_DOCS_REQUIRED'
+  | 'USER_DOCS_NOT_READY'
+  | 'USER_DOC_INVALID';
 
 export class ApiClientError extends Error {
   public readonly code: ApiErrorCode;
@@ -102,7 +115,7 @@ export class MentorApiClient {
     const raw = this.getConfig().requestTimeoutMs;
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1000
       ? Math.floor(raw)
-      : DEFAULT_REQUEST_TIMEOUT_MS;
+      : DEFAULT_ANALYZE_TIMEOUT_MS;
   }
 
   public async checkHealth(): Promise<BackendHealthStatus> {
@@ -120,7 +133,7 @@ export class MentorApiClient {
     const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
 
     try {
-      const response = await fetch(`${baseUrl}/api/v1/health`, {
+      const response = await this.sendRequest(`${baseUrl}/api/v1/health`, {
         method: 'GET',
         headers: this.buildHeaders(),
         signal: controller.signal,
@@ -241,6 +254,7 @@ export class MentorApiClient {
     if (useMockMode) {
       try {
         const mockRes = await this.mockService.analyze(request, signal);
+        this.throwIfErrorPayload(mockRes, 400);
         return this.normalizeAnalyzeResponse(mockRes, request.selected_level);
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -258,6 +272,8 @@ export class MentorApiClient {
 
     const baseUrl = this.normalizeBaseUrl(backendBaseUrl);
     const endpoint = `${baseUrl}/api/v1/debug/analyze`;
+    const timeoutMs = this.getRequestTimeoutMs();
+
     const response = await this.fetchWithTimeoutAndAbort(
       endpoint,
       {
@@ -265,7 +281,7 @@ export class MentorApiClient {
         headers: this.buildHeaders(),
         body: serializedPayload,
       },
-      null,
+      timeoutMs,
       signal,
       baseUrl
     );
@@ -276,31 +292,7 @@ export class MentorApiClient {
       throw this.buildHttpError(response.status, parsed);
     }
 
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      ((parsed as Record<string, unknown>).status === 'error' ||
-        ((parsed as Record<string, unknown>).error !== null &&
-          (parsed as Record<string, unknown>).error !== undefined))
-    ) {
-      const { code: serverCode, message: errMsg } = this.extractErrorInfo(parsed);
-      if (serverCode === 'SESSION_NOT_FOUND') {
-        throw new ApiClientError(
-          errMsg || 'Phiên hội thoại không tồn tại hoặc đã hết hạn.',
-          'SESSION_NOT_FOUND',
-          404,
-          'SESSION_NOT_FOUND',
-          true
-        );
-      }
-      throw new ApiClientError(
-        errMsg ?? 'Backend trả về trạng thái lỗi khi phân tích.',
-        'API_ERROR',
-        response.status,
-        serverCode,
-        true
-      );
-    }
+    this.throwIfErrorPayload(parsed, response.status);
 
     if (!this.isAnalyzeDebugResponse(parsed)) {
       throw new ApiClientError(
@@ -313,28 +305,47 @@ export class MentorApiClient {
     return this.normalizeAnalyzeResponse(parsed, request.selected_level);
   }
 
-  public async cancelAnalysis(requestId: string): Promise<void> {
-    const { useMockMode, backendBaseUrl } = this.getConfig();
-    if (useMockMode) {
+  private throwIfErrorPayload(parsed: unknown, statusCode: number): void {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      ((parsed as Record<string, unknown>).status !== 'error' &&
+        ((parsed as Record<string, unknown>).error === null ||
+          (parsed as Record<string, unknown>).error === undefined))
+    ) {
       return;
     }
 
-    const baseUrl = this.normalizeBaseUrl(backendBaseUrl);
-    const endpoint = `${baseUrl}/api/v1/debug/cancel/${encodeURIComponent(requestId)}`;
-    const response = await this.fetchWithTimeoutAndAbort(
-      endpoint,
-      {
-        method: 'POST',
-        headers: this.buildHeaders(),
-      },
-      5_000,
-      undefined,
-      baseUrl
-    );
-    const parsed = await this.parseJsonResponse(response);
-    if (!response.ok) {
-      throw this.buildHttpError(response.status, parsed);
+    const { code: serverCode, message: errMsg } = this.extractErrorInfo(parsed);
+    if (serverCode === 'SESSION_NOT_FOUND') {
+      throw new ApiClientError(
+        errMsg || 'Phiên hội thoại không tồn tại hoặc đã hết hạn.',
+        'SESSION_NOT_FOUND',
+        404,
+        'SESSION_NOT_FOUND',
+        true
+      );
     }
+    if (
+      serverCode === 'USER_DOCS_REQUIRED' ||
+      serverCode === 'USER_DOCS_NOT_READY' ||
+      serverCode === 'USER_DOC_INVALID'
+    ) {
+      throw new ApiClientError(
+        errMsg || 'Cần tải lên và chọn tài liệu RAG hợp lệ trước khi phân tích.',
+        serverCode,
+        400,
+        serverCode,
+        false
+      );
+    }
+    throw new ApiClientError(
+      errMsg ?? 'Backend trả về trạng thái lỗi khi phân tích.',
+      'API_ERROR',
+      statusCode,
+      serverCode,
+      true
+    );
   }
 
   public async listSessions(
@@ -450,7 +461,6 @@ export class MentorApiClient {
         content: String(m.content ?? m.answer ?? m.message ?? ''),
         suggested_code:
           typeof m.suggested_code === 'string' ? m.suggested_code : null,
-        target_range: this.normalizeTargetRange(m.target_range),
         references: this.normalizeReferences(m.references),
         created_at: typeof m.created_at === 'string' ? m.created_at : undefined,
       }));
@@ -503,25 +513,331 @@ export class MentorApiClient {
     }
   }
 
-  private buildHeaders(): Record<string, string> {
+  public async listDocuments(signal?: AbortSignal): Promise<DocumentListResponse> {
+    if (this.isMockMode()) {
+      return this.mockService.listDocuments();
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+
+    const docsRaw =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).documents)
+        ? ((parsed as Record<string, unknown>).documents as unknown[])
+        : [];
+    const documents = docsRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => this.normalizeDocumentItem(item))
+      .filter((doc) => doc.document_id.length > 0);
+
+    return {
+      user_id:
+        parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).user_id === 'string'
+          ? String((parsed as Record<string, unknown>).user_id)
+          : undefined,
+      documents,
+    };
+  }
+
+  public async uploadDocument(
+    fileName: string,
+    content: Uint8Array,
+    signal?: AbortSignal
+  ): Promise<UserDocumentItem> {
+    if (this.isMockMode()) {
+      try {
+        return await this.mockService.uploadDocument(fileName, content);
+      } catch (err) {
+        throw new ApiClientError(
+          err instanceof Error ? err.message : 'Không thể tải tài liệu lên.',
+          'HTTP_ERROR',
+          400,
+          'INVALID_FILE_TYPE',
+          false
+        );
+      }
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents`;
+    const boundary = `----AIMentorBoundary${Date.now().toString(16)}`;
+    const body = this.buildMultipartBody(boundary, fileName, content);
+    const headers = this.buildHeaders(false);
+    headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
+
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        body: new Uint8Array(body),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new ApiClientError(
+        'Phản hồi tải tài liệu không đúng định dạng.',
+        'INVALID_RESPONSE',
+        response.status
+      );
+    }
+    return this.normalizeDocumentItem(parsed as Record<string, unknown>);
+  }
+
+  public async deleteDocument(
+    documentId: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (this.isMockMode()) {
+      await this.mockService.deleteDocument(documentId);
+      return;
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const endpoint = `${baseUrl}/api/v1/documents/${encodeURIComponent(documentId)}`;
+    const response = await this.fetchWithTimeoutAndAbort(
+      endpoint,
+      {
+        method: 'DELETE',
+        headers: this.buildHeaders(),
+      },
+      this.getRequestTimeoutMs(),
+      signal,
+      baseUrl
+    );
+
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok) {
+      throw this.buildHttpError(response.status, parsed);
+    }
+  }
+
+  private buildMultipartBody(
+    boundary: string,
+    fileName: string,
+    content: Uint8Array
+  ): Buffer {
+    const cleanName = fileName.replace(/[\r\n"]/g, '_');
+    const ext = cleanName.split('.').pop()?.toLowerCase() ?? '';
+    const mimeByExt: Record<string, string> = {
+      pdf: 'application/pdf',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      md: 'text/markdown',
+      txt: 'text/plain',
+    };
+    const mime = mimeByExt[ext] ?? 'application/octet-stream';
+    const header = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${cleanName}"\r\n` +
+        `Content-Type: ${mime}\r\n\r\n`,
+      'utf8'
+    );
+    const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+    return Buffer.concat([header, Buffer.from(content), footer]);
+  }
+
+  private normalizeDocumentItem(item: Record<string, unknown>): UserDocumentItem {
+    const rawType = String(item.file_type ?? 'txt').toLowerCase();
+    const fileType: UserDocumentItem['file_type'] =
+      rawType === 'pdf' || rawType === 'docx' || rawType === 'md' ? rawType : 'txt';
+    const rawStatus = String(item.status ?? 'PROCESSING').toUpperCase();
+    const status: UserDocumentItem['status'] =
+      rawStatus === 'SUCCESS' || rawStatus === 'FAILED' ? rawStatus : 'PROCESSING';
+    return {
+      document_id: String(item.document_id ?? ''),
+      scope: item.scope === 'GLOBAL' ? 'GLOBAL' : 'USER',
+      user_id: typeof item.user_id === 'string' ? item.user_id : null,
+      file_name: String(item.file_name ?? 'document'),
+      file_type: fileType,
+      file_size_bytes: Number(item.file_size_bytes ?? 0),
+      status,
+      chunk_count: Number(item.chunk_count ?? 0),
+      error_message: typeof item.error_message === 'string' ? item.error_message : null,
+      created_at: String(item.created_at ?? ''),
+      updated_at: String(item.updated_at ?? ''),
+    };
+  }
+
+  private buildHeaders(includeJsonContentType: boolean = true): Record<string, string> {
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
       Accept: 'application/json',
     };
+    if (includeJsonContentType) {
+      headers['Content-Type'] = 'application/json';
+    }
     const clientId = this.getClientIdFn?.() ?? this.getConfig().clientId;
     if (clientId && clientId.trim().length > 0) {
       headers['X-Client-Id'] = clientId.trim();
     }
+    const authToken = this.getConfig().authToken?.trim();
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
+    }
     return headers;
+  }
+
+  private isLoopbackHost(hostname: string): boolean {
+    const lower = hostname.toLowerCase();
+    return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]';
+  }
+
+  private toRequestBuffer(body: RequestInit['body']): Buffer | undefined {
+    if (body === undefined || body === null) {
+      return undefined;
+    }
+    if (typeof body === 'string') {
+      return Buffer.from(body, 'utf8');
+    }
+    if (Buffer.isBuffer(body)) {
+      return body;
+    }
+    if (body instanceof Uint8Array) {
+      return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+    }
+    if (body instanceof ArrayBuffer) {
+      return Buffer.from(body);
+    }
+    return Buffer.from(String(body), 'utf8');
+  }
+
+  private sendRequest(endpoint: string, init: RequestInit): Promise<SimpleHttpResponse> {
+    const parsed = new URL(endpoint);
+    if (!this.isLoopbackHost(parsed.hostname)) {
+      return fetch(endpoint, init);
+    }
+
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const rawHeaders: Record<string, string> = {};
+    if (init.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((value, key) => {
+          rawHeaders[key] = value;
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [key, value] of init.headers) {
+          rawHeaders[key] = value;
+        }
+      } else {
+        for (const [key, value] of Object.entries(init.headers)) {
+          if (value !== undefined) {
+            rawHeaders[key] = String(value);
+          }
+        }
+      }
+    }
+
+    const payload = this.toRequestBuffer(init.body);
+    if (payload !== undefined && !Object.keys(rawHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+      rawHeaders['Content-Length'] = String(payload.byteLength);
+    }
+
+    return new Promise<SimpleHttpResponse>((resolve, reject) => {
+      const signal = init.signal;
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        reject(abortErr);
+        return;
+      }
+
+      let settled = false;
+      const onAbort = () => {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        req.destroy(abortErr);
+      };
+
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      const req = transport.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname.toLowerCase() === 'localhost' ? '127.0.0.1' : parsed.hostname.replace(/^\[|\]$/g, ''),
+          port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+          path: `${parsed.pathname}${parsed.search}`,
+          method: init.method ?? 'GET',
+          headers: rawHeaders,
+          agent: false,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer | string) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            cleanup();
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const status = res.statusCode ?? 0;
+            resolve({
+              ok: status >= 200 && status < 300,
+              status,
+              text: async () => rawBody,
+            });
+          });
+          res.on('error', (err) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            cleanup();
+            reject(err);
+          });
+        }
+      );
+
+      req.on('error', (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      if (payload !== undefined) {
+        req.write(payload);
+      }
+      req.end();
+    });
   }
 
   private async fetchWithTimeoutAndAbort(
     endpoint: string,
     init: RequestInit,
-    timeoutMs: number | null,
+    timeoutMs: number,
     externalSignal: AbortSignal | undefined,
     baseUrl: string
-  ): Promise<Response> {
+  ): Promise<SimpleHttpResponse> {
     if (externalSignal?.aborted) {
       throw new ApiClientError(
         'Đã dừng yêu cầu theo thao tác người dùng.',
@@ -536,13 +852,10 @@ export class MentorApiClient {
     let timedOut = false;
     let userAborted = false;
 
-    const timer =
-      timeoutMs === null
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            combinedController.abort();
-          }, timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      combinedController.abort();
+    }, timeoutMs);
 
     const onExternalAbort = () => {
       userAborted = true;
@@ -551,7 +864,7 @@ export class MentorApiClient {
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
-      return await fetch(endpoint, {
+      return await this.sendRequest(endpoint, {
         ...init,
         signal: combinedController.signal,
       });
@@ -565,9 +878,9 @@ export class MentorApiClient {
           false
         );
       }
-      if (timedOut) {
+      if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
         throw new ApiClientError(
-          `Hết thời gian chờ phản hồi từ Backend (quá ${Math.round((timeoutMs ?? 0) / 1000)} giây).`,
+          `Hết thời gian chờ phản hồi từ Backend (quá ${Math.round(timeoutMs / 1000)} giây).`,
           'TIMEOUT',
           504,
           'TIMEOUT',
@@ -583,14 +896,12 @@ export class MentorApiClient {
         true
       );
     } finally {
-      if (timer) {
-        clearTimeout(timer);
-      }
+      clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  private async parseJsonResponse(response: Response): Promise<unknown> {
+  private async parseJsonResponse(response: SimpleHttpResponse): Promise<unknown> {
     const rawText = await response.text();
     if (!rawText) {
       return null;
@@ -631,6 +942,21 @@ export class MentorApiClient {
         'PAYLOAD_TOO_LARGE',
         413,
         serverCode ?? 'PAYLOAD_TOO_LARGE',
+        false
+      );
+    }
+
+    if (
+      status === 400 &&
+      (serverCode === 'USER_DOCS_REQUIRED' ||
+        serverCode === 'USER_DOCS_NOT_READY' ||
+        serverCode === 'USER_DOC_INVALID')
+    ) {
+      return new ApiClientError(
+        serverMessage || 'Cần tải lên và chọn tài liệu cá nhân RAG hợp lệ trước khi phân tích.',
+        serverCode,
+        400,
+        serverCode,
         false
       );
     }
@@ -733,31 +1059,10 @@ export class MentorApiClient {
     fallbackLevel: PedagogicalLevel
   ): DebugAnalyzeResponse {
     const level = this.normalizeLevelValue(raw.level ?? fallbackLevel);
-    const targetRange = this.normalizeTargetRange(raw.target_range);
-    const hasInvalidTargetRange =
-      raw.target_range !== undefined &&
-      raw.target_range !== null &&
-      targetRange === null;
     const suggestedCode =
-      level === 'SOLUTION' &&
-      !hasInvalidTargetRange &&
-      typeof raw.suggested_code === 'string'
+      level === 'SOLUTION' && typeof raw.suggested_code === 'string'
         ? raw.suggested_code
         : null;
-    const confidence =
-      typeof raw.confidence === 'number' &&
-      Number.isFinite(raw.confidence) &&
-      raw.confidence >= 0 &&
-      raw.confidence <= 1
-        ? raw.confidence
-        : null;
-    const analysisLimitations = Array.isArray(raw.analysis_limitations)
-      ? raw.analysis_limitations.filter(
-          (item): item is string =>
-            typeof item === 'string' && item.trim().length > 0
-        )
-      : [];
-    const validation = this.normalizeAnalysisValidation(raw.validation);
 
     return {
       request_id: raw.request_id,
@@ -766,71 +1071,12 @@ export class MentorApiClient {
       level,
       answer: raw.answer,
       suggested_code: suggestedCode,
-      target_range: targetRange,
-      target_range_invalid: hasInvalidTargetRange,
-      confidence,
-      analysis_limitations: analysisLimitations,
-      validation,
-      findings: Array.isArray(raw.findings) ? raw.findings : [],
       references: this.normalizeReferences(raw.references),
-      required_context: Array.isArray(raw.required_context)
-        ? raw.required_context.filter(
-            (path): path is string => typeof path === 'string'
-          )
+      analysis_mode: raw.analysis_mode === 'BUSINESS_DOCS' ? 'BUSINESS_DOCS' : 'STANDARD',
+      used_user_docs: Array.isArray(raw.used_user_docs)
+        ? raw.used_user_docs.map((item) => String(item))
         : [],
-      terminal_command:
-        typeof raw.terminal_command === 'string'
-          ? raw.terminal_command
-          : null,
       error: raw.error ?? null,
-    };
-  }
-
-  private normalizeAnalysisValidation(
-    value: unknown
-  ): AnalysisValidation | null {
-    if (!value || typeof value !== 'object') {
-      return null;
-    }
-    const validation = value as Record<string, unknown>;
-    if (
-      (validation.status !== 'passed' && validation.status !== 'failed') ||
-      typeof validation.retries !== 'number' ||
-      !Number.isInteger(validation.retries) ||
-      validation.retries < 0
-    ) {
-      return null;
-    }
-    return {
-      status: validation.status,
-      retries: validation.retries,
-    };
-  }
-
-  private normalizeTargetRange(
-    value: unknown
-  ): DebugAnalyzeResponse['target_range'] {
-    if (!value || typeof value !== 'object') {
-      return null;
-    }
-    const target = value as Record<string, unknown>;
-    const startLine = target.start_line;
-    const endLine = target.end_line;
-    if (
-      typeof target.relative_path !== 'string' ||
-      typeof startLine !== 'number' ||
-      typeof endLine !== 'number' ||
-      !Number.isInteger(startLine) ||
-      !Number.isInteger(endLine) ||
-      startLine < 1 ||
-      endLine < startLine
-    ) {
-      return null;
-    }
-    return {
-      relative_path: target.relative_path,
-      start_line: startLine,
-      end_line: endLine,
     };
   }
 

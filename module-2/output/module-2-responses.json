@@ -1,0 +1,133 @@
+{
+  "health": {
+    "http_status": 200,
+    "response": {
+      "status": "ok",
+      "service": "module2-backend-orchestrator",
+      "version": "2.0.0",
+      "database": "sqlite-fallback",
+      "mock_ai_mode": true,
+      "ai_engine": {
+        "status": "mocked",
+        "service": "module3-ai-rag-engine"
+      }
+    }
+  },
+  "analysis_cases": [
+    {
+      "selected_level": "BASIC_HINT",
+      "http_status": 200,
+      "response": {
+        "request_id": "c977e917-1d1b-4c10-9510-08de1455cede",
+        "session_id": "6f869fdc-5bd0-4a4e-b46f-62a7bc429e54",
+        "status": "success",
+        "level": "BASIC_HINT",
+        "answer": "1. Định vị vùng nghi ngờ\nHãy kiểm tra lại logic xử lý xung quanh **dòng 3** (nhóm lỗi `pylance`).\n\n2. Câu hỏi gợi mở\nĐiều kiện dừng hoặc giá trị biên của biến tại vị trí này có vượt quá phạm vi hợp lệ khi chạy thực tế không?",
+        "suggested_code": null,
+        "references": [
+          {
+            "title": "Python Official Documentation — Error & Exception Handling",
+            "source": "docs.python.org/3/tutorial/errors.html",
+            "programming_language": "python",
+            "snippet": "Verify boundary conditions and index ranges before accessing sequence elements."
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "selected_level": "DETAILED_EXPLANATION",
+      "http_status": 200,
+      "response": {
+        "request_id": "77a140ba-22fb-4393-a8cf-b38de2d2a071",
+        "session_id": "6f869fdc-5bd0-4a4e-b46f-62a7bc429e54",
+        "status": "success",
+        "level": "DETAILED_EXPLANATION",
+        "answer": "1. Phân tích nguyên nhân kỹ thuật\nLỗi `pylance` tại **dòng 3** xảy ra do biểu thức truy cập hoặc điều kiện lặp chạm tới phần tử nằm ngoài giới hạn hợp lệ của dữ liệu đầu vào.\n\n2. Hướng kiểm tra trên Debugger\nĐặt breakpoint ngay trước dòng 3, theo dõi giá trị biến đếm và kích thước thực tế của tập dữ liệu ở vòng lặp cuối cùng.",
+        "suggested_code": null,
+        "references": [
+          {
+            "title": "Python Language Reference — Sequence & Boundary Rules",
+            "source": "docs.python.org/3/library/stdtypes.html",
+            "programming_language": "python",
+            "snippet": "Valid indices for a sequence of length n are 0 through n - 1."
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "selected_level": "SOLUTION",
+      "http_status": 200,
+      "response": {
+        "request_id": "cfa7825d-3d05-4d00-9a65-2f37be739e72",
+        "session_id": "6f869fdc-5bd0-4a4e-b46f-62a7bc429e54",
+        "status": "success",
+        "level": "SOLUTION",
+        "answer": "1. Nguyên nhân gốc rễ\nTại **dòng 3**, chương trình gặp lỗi `pylance` do điều kiện biên vượt quá giới hạn cho phép.\n\n2. Phương án khắc phục\nĐiều chỉnh lại cận trên của điều kiện lặp/truy cập dữ liệu như đoạn mã đề xuất bên dưới.",
+        "suggested_code": "def sum_elements(arr):\n    total = 0\n    for i in range(len(arr)):\n        total += arr[i]\n    return total",
+        "references": [
+          {
+            "title": "Python Standard Library — Safe Iteration Patterns",
+            "source": "docs.python.org/3/tutorial/controlflow.html",
+            "programming_language": "python",
+            "snippet": "Iterate directly over sequence bounds without exceeding length - 1."
+          }
+        ],
+        "error": null
+      }
+    }
+  ],
+  "session_detail": {
+    "session_id": "6f869fdc-5bd0-4a4e-b46f-62a7bc429e54",
+    "title": "src/main.py",
+    "language": "python",
+    "status": "active",
+    "created_at": "2026-12-13T06:20:27.397680+00:00",
+    "updated_at": "2026-12-13T06:20:27.427756+00:00",
+    "messages": [
+      {
+        "message_id": "b24e2248-2d99-47e9-a48c-341dd34bd4c9",
+        "role": "user",
+        "level": "Level 1",
+        "content": "Vòng lặp truy cập sai phần tử cuối của danh sách.",
+        "created_at": "2026-12-13T06:20:27.397680+00:00"
+      },
+      {
+        "message_id": "74c3a6e8-bb7a-46d7-86ed-d5011b3937bd",
+        "role": "assistant",
+        "level": "Level 1",
+        "content": "1. Định vị vùng nghi ngờ\nHãy kiểm tra lại logic xử lý xung quanh **dòng 3** (nhóm lỗi `pylance`).\n\n2. Câu hỏi gợi mở\nĐiều kiện dừng hoặc giá trị biên của biến tại vị trí này có vượt quá phạm vi hợp lệ khi chạy thực tế không?",
+        "created_at": "2026-12-13T06:20:27.397680+00:00"
+      },
+      {
+        "message_id": "118b5d30-6779-49a8-93d9-ba9b5da85e13",
+        "role": "user",
+        "level": "Level 2",
+        "content": "Vòng lặp truy cập sai phần tử cuối của danh sách.",
+        "created_at": "2026-12-13T06:20:27.413230+00:00"
+      },
+      {
+        "message_id": "e753b4a6-ce9c-422f-aebb-dbc48712843a",
+        "role": "assistant",
+        "level": "Level 2",
+        "content": "1. Phân tích nguyên nhân kỹ thuật\nLỗi `pylance` tại **dòng 3** xảy ra do biểu thức truy cập hoặc điều kiện lặp chạm tới phần tử nằm ngoài giới hạn hợp lệ của dữ liệu đầu vào.\n\n2. Hướng kiểm tra trên Debugger\nĐặt breakpoint ngay trước dòng 3, theo dõi giá trị biến đếm và kích thước thực tế của tập dữ liệu ở vòng lặp cuối cùng.",
+        "created_at": "2026-12-13T06:20:27.413230+00:00"
+      },
+      {
+        "message_id": "edd51072-12e2-4073-9a35-5f7ecb86d4a9",
+        "role": "user",
+        "level": "Level 3",
+        "content": "Vòng lặp truy cập sai phần tử cuối của danh sách.",
+        "created_at": "2026-12-13T06:20:27.427756+00:00"
+      },
+      {
+        "message_id": "4cd5a8b0-9f93-409d-bf9f-9aee312f2dfb",
+        "role": "assistant",
+        "level": "Level 3",
+        "content": "1. Nguyên nhân gốc rễ\nTại **dòng 3**, chương trình gặp lỗi `pylance` do điều kiện biên vượt quá giới hạn cho phép.\n\n2. Phương án khắc phục\nĐiều chỉnh lại cận trên của điều kiện lặp/truy cập dữ liệu như đoạn mã đề xuất bên dưới.",
+        "created_at": "2026-12-13T06:20:27.427756+00:00"
+      }
+    ]
+  }
+}

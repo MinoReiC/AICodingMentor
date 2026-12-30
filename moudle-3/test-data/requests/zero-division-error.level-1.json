@@ -1,0 +1,25 @@
+{
+  "request_id": "0a47fe13-f2f4-4212-8437-63e450fbad80",
+  "session_id": "67eb7fd4-7f45-4ea6-9cf4-102602ebfb0d",
+  "user_id": null,
+  "use_user_docs": false,
+  "message": "Hàm tính tỷ lệ thành công chạy được khi có kết quả. Em nên kiểm tra gì khi danh sách chưa có phần tử? Theo yêu cầu, lúc chưa có kết quả thì tỷ lệ là 0.0.",
+  "code_snippet": "def success_ratio(results):\n    successes = sum(result == \"ok\" for result in results)\n    total = len(results)\n    return successes / total",
+  "relative_path": "src/metrics.py",
+  "line_offset": 51,
+  "language": "python",
+  "hint_level": "Level 1",
+  "parsed_error": {
+    "error_category": "RUNTIME",
+    "error_type": "ZeroDivisionError",
+    "error_message": "division by zero",
+    "error_line": 54
+  },
+  "raw_diagnostics": [],
+  "terminal_log": "Traceback (most recent call last):\n  File \"src/metrics.py\", line 54, in success_ratio\n    return successes / total\nZeroDivisionError: division by zero",
+  "conversation_history": [],
+  "execution_trace": {
+    "function": "success_ratio",
+    "locals_at_error": {"results": [], "successes": 0, "total": 0}
+  }
+}

@@ -1,0 +1,334 @@
+{
+  "checkedAt": "2026-12-20T01:35:12.690255+07:00",
+  "module2Health": {
+    "httpStatus": 200,
+    "response": {
+      "status": "healthy",
+      "version": "2.0.0",
+      "timestamp": "2026-12-19T18:35:01.743436+00:00",
+      "components": {
+        "backend": "up",
+        "postgres": "up",
+        "ai_engine": "up"
+      },
+      "database": "postgresql",
+      "mock_ai_mode": false,
+      "ai_engine": {
+        "status": "ok",
+        "service": "module3-ai-rag-engine",
+        "ollama_status": "up",
+        "rag_status": "ready"
+      }
+    }
+  },
+  "module3Health": {
+    "httpStatus": 200,
+    "response": {
+      "status": "ok",
+      "service": "module3-ai-rag-engine",
+      "ollama_status": "up",
+      "rag_status": "ready"
+    }
+  },
+  "analysis": {
+    "selected_level": "DETAILED_EXPLANATION",
+    "httpStatus": 200,
+    "response": {
+      "request_id": "6396177c-290d-49ed-954a-af2a360a6397",
+      "session_id": "b7063509-d78c-4454-91b6-f969a57ee1de",
+      "status": "success",
+      "level": "DETAILED_EXPLANATION",
+      "hint_level": "Level 2",
+      "answer": "1. Dấu hiệu\nChương trình gặp lỗi IndexError: list index out of range tại vòng lặp duyệt danh sách.\n\n2. Nguyên nhân\nNguyên nhân là cận trên của vòng lặp cộng thêm một nên ở lượt cuối chỉ số bằng đúng độ dài danh sách.\n\n3. Cách xác nhận\nHãy thử in giá trị chỉ số ở từng lượt lặp và kiểm tra thêm trường hợp danh sách rỗng.",
+      "suggested_code": null,
+      "references": [
+        {
+          "title": "python-debugging.md",
+          "source": "python-debugging.md#page=1",
+          "programming_language": "python",
+          "snippet": "# Python Debugging Knowledge Base\n\n## IndexError and Off-By-One Loop Bounds (`range`, `len`, slicing)\nIn Python, a sequence (`list`, `tuple`, `str`) of length `n` has valid zero-based indices from `0` to `n - 1`. Calling `range(stop)` generates `0 .. stop - 1`. Using `range(len(arr) + 1)` or `while i <= len(arr)` causes an extra iteration at `i == len(arr)`, raising `IndexError: list index out of range`. Accessing `arr[0]` or `arr[-1]` on an empty list `[]` also raises `IndexError`. Fix off-by-one bounds with `range(len(arr))`, iterate directly (`for item in arr:`), or guard empty sequences before indexing.",
+          "document_id": "seed:python-debugging",
+          "page": 1,
+          "relevance": 0.9235
+        }
+      ],
+      "confidence": {
+        "level": "HIGH",
+        "basis": [
+          "Request có cung cấp code snippet.",
+          "AST không phát hiện lỗi cú pháp.",
+          "AST nhận diện 1 symbol trong snippet.",
+          "Backend đã chuẩn hóa lỗi IndexError.",
+          "Có 1 diagnostic từ IDE.",
+          "Có terminal log để đối chiếu.",
+          "Loại lỗi và vị trí nằm trong vùng snippet, đồng thời được log/diagnostic đối chiếu."
+        ]
+      },
+      "validation": {
+        "status": "partial",
+        "checks": [
+          {
+            "name": "static_analysis",
+            "status": "passed",
+            "detail": "AST đã phân tích snippet."
+          },
+          {
+            "name": "rag_retrieval",
+            "status": "passed",
+            "detail": "Đã trích dẫn 1 chunk từ ChromaDB."
+          },
+          {
+            "name": "response_guardrails",
+            "status": "passed",
+            "detail": "Đầu ra đúng schema và không vi phạm quy tắc cấp độ."
+          },
+          {
+            "name": "suggested_code_syntax",
+            "status": "skipped",
+            "detail": "Không có đề xuất code hoặc parser không hỗ trợ ngôn ngữ này."
+          },
+          {
+            "name": "runtime_execution",
+            "status": "skipped",
+            "detail": "Không thực thi code người dùng; runtime validation nằm ngoài phạm vi AI Engine."
+          }
+        ],
+        "warnings": []
+      },
+      "error": null
+    }
+  },
+  "analysisCases": [
+    {
+      "selected_level": "BASIC_HINT",
+      "httpStatus": 200,
+      "response": {
+        "request_id": "94e0ba3c-c713-47ba-bb09-62ace9344e16",
+        "session_id": "b7063509-d78c-4454-91b6-f969a57ee1de",
+        "status": "success",
+        "level": "BASIC_HINT",
+        "hint_level": "Level 1",
+        "answer": "1. Dấu hiệu cần quan sát\nHãy quan sát điều kiện dừng của vòng lặp ở vùng được đánh dấu.\n\n2. Câu hỏi gợi mở\nỞ lượt lặp cuối cùng, chỉ số truy cập có còn nhỏ hơn số phần tử thực tế của danh sách không?",
+        "suggested_code": null,
+        "references": [
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "# Python Debugging Knowledge Base\n\n## IndexError and Off-By-One Loop Bounds (`range`, `len`, slicing)\nIn Python, a sequence (`list`, `tuple`, `str`) of length `n` has valid zero-based indices from `0` to `n - 1`. Calling `range(stop)` generates `0 .. stop - 1`. Using `range(len(arr) + 1)` or `while i <= len(arr)` causes an extra iteration at `i == len(arr)`, raising `IndexError: list index out of range`. Accessing `arr[0]` or `arr[-1]` on an empty list `[]` also raises `IndexError`. Fix off-by-one bounds with `range(len(arr))`, iterate directly (`for item in arr:`), or guard empty sequences before indexing.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.9235
+          }
+        ],
+        "confidence": {
+          "level": "HIGH",
+          "basis": [
+            "Request có cung cấp code snippet.",
+            "AST không phát hiện lỗi cú pháp.",
+            "AST nhận diện 1 symbol trong snippet.",
+            "Backend đã chuẩn hóa lỗi IndexError.",
+            "Có 1 diagnostic từ IDE.",
+            "Có terminal log để đối chiếu.",
+            "Loại lỗi và vị trí nằm trong vùng snippet, đồng thời được log/diagnostic đối chiếu."
+          ]
+        },
+        "validation": {
+          "status": "partial",
+          "checks": [
+            {
+              "name": "static_analysis",
+              "status": "passed",
+              "detail": "AST đã phân tích snippet."
+            },
+            {
+              "name": "rag_retrieval",
+              "status": "passed",
+              "detail": "Đã trích dẫn 1 chunk từ ChromaDB."
+            },
+            {
+              "name": "response_guardrails",
+              "status": "passed",
+              "detail": "Đầu ra đúng schema và không vi phạm quy tắc cấp độ."
+            },
+            {
+              "name": "suggested_code_syntax",
+              "status": "skipped",
+              "detail": "Không có đề xuất code hoặc parser không hỗ trợ ngôn ngữ này."
+            },
+            {
+              "name": "runtime_execution",
+              "status": "skipped",
+              "detail": "Không thực thi code người dùng; runtime validation nằm ngoài phạm vi AI Engine."
+            }
+          ],
+          "warnings": []
+        },
+        "error": null
+      }
+    },
+    {
+      "selected_level": "DETAILED_EXPLANATION",
+      "httpStatus": 200,
+      "response": {
+        "request_id": "6396177c-290d-49ed-954a-af2a360a6397",
+        "session_id": "b7063509-d78c-4454-91b6-f969a57ee1de",
+        "status": "success",
+        "level": "DETAILED_EXPLANATION",
+        "hint_level": "Level 2",
+        "answer": "1. Dấu hiệu\nChương trình gặp lỗi IndexError: list index out of range tại vòng lặp duyệt danh sách.\n\n2. Nguyên nhân\nNguyên nhân là cận trên của vòng lặp cộng thêm một nên ở lượt cuối chỉ số bằng đúng độ dài danh sách.\n\n3. Cách xác nhận\nHãy thử in giá trị chỉ số ở từng lượt lặp và kiểm tra thêm trường hợp danh sách rỗng.",
+        "suggested_code": null,
+        "references": [
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "# Python Debugging Knowledge Base\n\n## IndexError and Off-By-One Loop Bounds (`range`, `len`, slicing)\nIn Python, a sequence (`list`, `tuple`, `str`) of length `n` has valid zero-based indices from `0` to `n - 1`. Calling `range(stop)` generates `0 .. stop - 1`. Using `range(len(arr) + 1)` or `while i <= len(arr)` causes an extra iteration at `i == len(arr)`, raising `IndexError: list index out of range`. Accessing `arr[0]` or `arr[-1]` on an empty list `[]` also raises `IndexError`. Fix off-by-one bounds with `range(len(arr))`, iterate directly (`for item in arr:`), or guard empty sequences before indexing.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.9235
+          }
+        ],
+        "confidence": {
+          "level": "HIGH",
+          "basis": [
+            "Request có cung cấp code snippet.",
+            "AST không phát hiện lỗi cú pháp.",
+            "AST nhận diện 1 symbol trong snippet.",
+            "Backend đã chuẩn hóa lỗi IndexError.",
+            "Có 1 diagnostic từ IDE.",
+            "Có terminal log để đối chiếu.",
+            "Loại lỗi và vị trí nằm trong vùng snippet, đồng thời được log/diagnostic đối chiếu."
+          ]
+        },
+        "validation": {
+          "status": "partial",
+          "checks": [
+            {
+              "name": "static_analysis",
+              "status": "passed",
+              "detail": "AST đã phân tích snippet."
+            },
+            {
+              "name": "rag_retrieval",
+              "status": "passed",
+              "detail": "Đã trích dẫn 1 chunk từ ChromaDB."
+            },
+            {
+              "name": "response_guardrails",
+              "status": "passed",
+              "detail": "Đầu ra đúng schema và không vi phạm quy tắc cấp độ."
+            },
+            {
+              "name": "suggested_code_syntax",
+              "status": "skipped",
+              "detail": "Không có đề xuất code hoặc parser không hỗ trợ ngôn ngữ này."
+            },
+            {
+              "name": "runtime_execution",
+              "status": "skipped",
+              "detail": "Không thực thi code người dùng; runtime validation nằm ngoài phạm vi AI Engine."
+            }
+          ],
+          "warnings": []
+        },
+        "error": null
+      }
+    },
+    {
+      "selected_level": "SOLUTION",
+      "httpStatus": 200,
+      "response": {
+        "request_id": "171a381a-db94-4dc5-b015-cf38044f6321",
+        "session_id": "b7063509-d78c-4454-91b6-f969a57ee1de",
+        "status": "success",
+        "level": "SOLUTION",
+        "hint_level": "Level 3",
+        "answer": "1. Dấu hiệu\n1. Dấu hiệu\nChương trình gặp lỗi IndexError: list index out of range tại vòng lặp duyệt danh sách.\n\n2. Nguyên nhân\nNguyên nhân là cận trên của vòng lặp cộng thêm một nên ở lượt cuối chỉ số bằng đúng độ dài danh sách.\n\n3. Cách xác nhận\nHãy thử in giá trị chỉ số ở từng lượt lặp và kiểm tra thêm trường hợp danh sách rỗng.\n\n2. Nguyên nhân\n4. Kiểm chứng\nHãy chạy lại chương trình với danh sách rỗng và kiểm tra lỗi.\n\n3. Hướng sửa\n5. Kiểm chứng\nHãy chạy lại chương trình với danh sách có ít nhất một phần tử và kiểm tra lỗi.\n\n4. Kiểm chứng\n6. Kiểm chứng\nHãy chạy lại chương trình với danh sách có nhiều hơn một phần tử và kiểm tra lỗi.",
+        "suggested_code": "def sum_elements(arr):\n    total = 0\n    for i in range(len(arr)):\n        total += arr[i]\n    return total",
+        "references": [
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "# Python Debugging Knowledge Base\n\n## IndexError and Off-By-One Loop Bounds (`range`, `len`, slicing)\nIn Python, a sequence (`list`, `tuple`, `str`) of length `n` has valid zero-based indices from `0` to `n - 1`. Calling `range(stop)` generates `0 .. stop - 1`. Using `range(len(arr) + 1)` or `while i <= len(arr)` causes an extra iteration at `i == len(arr)`, raising `IndexError: list index out of range`. Accessing `arr[0]` or `arr[-1]` on an empty list `[]` also raises `IndexError`. Fix off-by-one bounds with `range(len(arr))`, iterate directly (`for item in arr:`), or guard empty sequences before indexing.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.9235
+          },
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "## TypeError, NoneType, and Unexpected Argument Types\n`TypeError` occurs when an operation or function receives an incompatible type—for example `TypeError: unsupported operand type(s) for +: 'int' and 'str'`, `'NoneType' object is not subscriptable`, or `'NoneType' object is not iterable`. Many `NoneType` errors happen when a function lacks an explicit `return` statement (returning `None` implicitly) or when `list.sort()` / `list.append()` (which mutate in place and return `None`) is assigned back to a variable. Check variable types and return values at call boundaries.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.7819
+          },
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "## SyntaxError, IndentationError, and Mutable Default Arguments\n`SyntaxError` and `IndentationError` are caught before runtime by Python's parser/AST. Frequent causes are missing colons `:` after `def`/`if`/`for`, unclosed parentheses or brackets on preceding lines, `=` instead of `==` in conditions, or mixing tabs and spaces. Also watch for logic bugs from mutable default arguments (`def add_item(x, items=[]):`), which share one list across calls; use `items=None` and initialize `if items is None: items = []`.\n\n## Python Verification Checklist\nReproduce the failing case with a minimal input, then test boundary inputs: empty sequence `[]` or `\"\"`, single element `[x]`, zero/negative numbers, `None`, and typical multi-element inputs. Never claim runtime success unless tests actually ran.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.7617
+          },
+          {
+            "title": "python-debugging.md",
+            "source": "python-debugging.md#page=1",
+            "programming_language": "python",
+            "snippet": "## ValueError and Parsing or Unpacking Failures\n`ValueError` happens when an argument has the right type but an invalid value, such as `int(\"abc\")`, `float(\"\")`, `math.sqrt(-1)`, or `ValueError: not enough values to unpack` when destructuring a sequence whose length does not match. Validate string format (`str.isdigit()`, strip whitespace) before casting and verify sequence lengths before tuple unpacking.",
+            "document_id": "seed:python-debugging",
+            "page": 1,
+            "relevance": 0.6903
+          }
+        ],
+        "confidence": {
+          "level": "HIGH",
+          "basis": [
+            "Request có cung cấp code snippet.",
+            "AST không phát hiện lỗi cú pháp.",
+            "AST nhận diện 1 symbol trong snippet.",
+            "Backend đã chuẩn hóa lỗi IndexError.",
+            "Có 1 diagnostic từ IDE.",
+            "Có terminal log để đối chiếu.",
+            "Loại lỗi và vị trí nằm trong vùng snippet, đồng thời được log/diagnostic đối chiếu."
+          ]
+        },
+        "validation": {
+          "status": "partial",
+          "checks": [
+            {
+              "name": "static_analysis",
+              "status": "passed",
+              "detail": "AST đã phân tích snippet."
+            },
+            {
+              "name": "rag_retrieval",
+              "status": "passed",
+              "detail": "Đã trích dẫn 4 chunk từ ChromaDB."
+            },
+            {
+              "name": "response_guardrails",
+              "status": "passed",
+              "detail": "Đầu ra đúng schema và không vi phạm quy tắc cấp độ."
+            },
+            {
+              "name": "suggested_code_syntax",
+              "status": "passed",
+              "detail": "Đề xuất code hợp lệ theo parser AST."
+            },
+            {
+              "name": "runtime_execution",
+              "status": "skipped",
+              "detail": "Không thực thi code người dùng; runtime validation nằm ngoài phạm vi AI Engine."
+            }
+          ],
+          "warnings": []
+        },
+        "error": null
+      }
+    }
+  ]
+}

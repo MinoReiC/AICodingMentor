@@ -27,10 +27,11 @@ services:
       SQLITE_FALLBACK_PATH: /app/mentor_local.db
       ENABLE_HISTORY_STORAGE: "true"
       AI_ENGINE_URL: http://host.docker.internal:8001
-      AI_TIMEOUT_SECONDS: "110"
-      MOCK_AI_MODE: "False"
+      AI_TIMEOUT_SECONDS: "25"
+      MOCK_AI_MODE: "${MOCK_AI_MODE:-false}"
+      MODULE3_INTERNAL_TOKEN: ${MODULE3_INTERNAL_TOKEN:?Set MODULE3_INTERNAL_TOKEN in module-2/.env}
       ACCESS_TOKEN: ""
-      ADMIN_API_KEY: admin-secret-key-2026
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?Set ADMIN_API_KEY in module-2/.env}
       UPLOAD_DIR: /app/uploads
     depends_on:
       db:
@@ -40,5 +41,3 @@ services:
 
 volumes:
   pgdata:
-    external: true
-    name: aicodingmentor_pgdata
