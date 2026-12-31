@@ -5,7 +5,7 @@ Module 2 nhận yêu cầu debug từ client, xác thực dữ liệu, chuẩn h
 ## Luồng chính
 
 1. Client gọi `POST /api/v1/debug/analyze` với `X-Client-Id` là UUID v4.
-2. Backend kiểm tra payload tối đa 100 KB, request ID, ngôn ngữ, session ownership và cấp hướng dẫn.
+2. Backend kiểm tra payload tối đa 512 KB, request ID, ngôn ngữ, session ownership và cấp hướng dẫn.
 3. Parser chuẩn hóa lỗi từ diagnostics/terminal log; extractor giữ tối đa 20 dòng trước và sau dòng lỗi.
 4. Backend gọi `POST /internal/v1/ai/diagnose` tại Module 3 bằng `Authorization: Bearer <MODULE3_INTERNAL_TOKEN>`.
 5. Module 3 gọi Ollama cục bộ, lấy tài liệu liên quan từ ChromaDB, rồi trả lời kèm references, confidence và validation.

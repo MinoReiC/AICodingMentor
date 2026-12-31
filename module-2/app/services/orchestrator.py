@@ -406,6 +406,7 @@ async def run_debug_orchestration(
         raw_diagnostics=[item.model_dump(exclude_none=True) for item in scoped_diagnostics],
         terminal_log=req.terminal_log,
         conversation_history=history_items,
+        cursor_line=req.file_context.cursor_line if req.file_context else None,
         debug_runtime_state=sanitized_runtime_state,
         user_hypothesis=sanitized_hypothesis,
         recurring_mistakes=recurring_mistakes,

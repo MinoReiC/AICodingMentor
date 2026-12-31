@@ -2,6 +2,8 @@
 
 import asyncio
 from dataclasses import dataclass
+import difflib
+import json
 import logging
 import os
 import re
@@ -17,8 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
-DEFAULT_TIMEOUT_SECONDS = 90
+DEFAULT_TIMEOUT_SECONDS = 170
 MAX_TIMEOUT_SECONDS = 180
+DEFAULT_NUM_CTX = 8192
+MIN_NUM_CTX = 2048
+MAX_NUM_CTX = 32768
 MAX_ATTEMPTS = 3
 SUPPORTED_PROVIDERS = {"ollama", "openai_compatible"}
 logger = logging.getLogger(__name__)
@@ -57,6 +62,45 @@ class FixDraft(HintDraft):
     suggested_code: str | None
 
 
+class _StepRewriteDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step: str
+
+
+_STEP_TITLES_BY_COUNT: dict[int, tuple[str, ...]] = {
+    2: ("Dấu hiệu cần quan sát", "Câu hỏi gợi mở"),
+    3: ("Dấu hiệu", "Nguyên nhân", "Cách xác nhận"),
+    4: ("Dấu hiệu", "Nguyên nhân", "Hướng sửa", "Kiểm chứng"),
+}
+_STEP_ROLE_INSTRUCTIONS = {
+    "Dấu hiệu": "Nêu rõ vị trí lỗi (tên hàm, số dòng nếu có) và biểu hiện bất thường quan sát được.",
+    "Dấu hiệu cần quan sát": "Nêu rõ vùng mã cần quan sát và biểu hiện bất thường, không tiết lộ đáp án.",
+    "Nguyên nhân": "Giải thích vì sao lỗi xảy ra dựa trên luồng thực thi của mã.",
+    "Cách xác nhận": "Mô tả cách chạy thử hoặc kiểm tra để người học tự xác nhận nguyên nhân.",
+    "Hướng sửa": (
+        "Chỉ mô tả thay đổi mã tối thiểu cần làm; nếu có mã gốc và mã đã sửa, chỉ nêu đúng khác biệt "
+        "giữa hai mã, không tự đề xuất cách sửa khác và không viết lại mã."
+    ),
+    "Kiểm chứng": "Mô tả cách chạy lại chương trình và các ca kiểm thử biên phù hợp với lỗi đã nêu.",
+    "Câu hỏi gợi mở": (
+        "Đặt câu hỏi gợi mở giúp người học tự quan sát vị trí hoặc điều kiện bất thường, "
+        "không tiết lộ đáp án hay mã sửa."
+    ),
+}
+_STEP_REPAIR_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"Bước\s*\d+\s*[:.)\-–—]\s*"
+    r"|(?:Bước\s*\d+\s*)?(?:Dấu hiệu cần quan sát|Dấu hiệu|Câu hỏi gợi mở|Nguyên nhân|Cách xác nhận|Hướng sửa|Kiểm chứng)\s*[:：\-–—]\s*"
+    r")",
+    re.IGNORECASE,
+)
+_CODE_LIKE_STEP_RE = re.compile(
+    r"\n|^\s*(?:def|class|for|while|if|elif|else|return|import|from|const|let|var|function)\b"
+    r"|[;{}]|(?:\+=|-=|\*=|//)"
+)
+
+
 class AnalysisDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -82,6 +126,7 @@ class LLMConfig:
     timeout: float
     api_key: str = ""
     allow_remote: bool = False
+    num_ctx: int = DEFAULT_NUM_CTX
 
 
 def _parse_bool(raw: str | None) -> bool:
@@ -163,6 +208,19 @@ def _read_config() -> LLMConfig:
             error_code="AI_CONFIGURATION_INVALID",
         )
 
+    raw_num_ctx = str(config.get("OLLAMA_NUM_CTX") or "").strip()
+    num_ctx = DEFAULT_NUM_CTX
+    if raw_num_ctx:
+        try:
+            num_ctx = int(raw_num_ctx)
+        except ValueError:
+            num_ctx = 0
+        if not MIN_NUM_CTX <= num_ctx <= MAX_NUM_CTX:
+            raise AIServiceError(
+                f"OLLAMA_NUM_CTX phải nằm trong khoảng {MIN_NUM_CTX}–{MAX_NUM_CTX}.",
+                error_code="AI_CONFIGURATION_INVALID",
+            )
+
     if provider == "ollama":
         base_url = (config.get("OLLAMA_BASE_URL") or config.get("LLM_BASE_URL") or "").strip() or DEFAULT_BASE_URL
         model = (config.get("OLLAMA_MODEL") or config.get("LLM_MODEL") or "").strip() or DEFAULT_MODEL
@@ -183,6 +241,7 @@ def _read_config() -> LLMConfig:
             timeout=timeout,
             api_key=api_key,
             allow_remote=allow_remote,
+            num_ctx=num_ctx,
         )
 
     base_url = (
@@ -206,6 +265,7 @@ def _read_config() -> LLMConfig:
         timeout=timeout,
         api_key=api_key,
         allow_remote=True,
+        num_ctx=num_ctx,
     )
 
 
@@ -251,6 +311,240 @@ def _build_auth_headers(cfg: LLMConfig) -> dict[str, str]:
     if not cfg.api_key:
         return {}
     return {"Authorization": f"Bearer {cfg.api_key}"}
+
+
+def _step_text_violation_indices(
+    violations: list[str],
+    *,
+    step_count: int,
+) -> list[int] | None:
+    if not violations:
+        return None
+    indices: set[int] = set()
+    for violation in violations:
+        match = re.match(r"^\s*Bước\s+(\d+)\b", violation)
+        if not match:
+            return None
+        index = int(match.group(1)) - 1
+        if not 0 <= index < step_count:
+            return None
+        indices.add(index)
+    return sorted(indices)
+
+
+def _extract_repair_source(input_data: str) -> tuple[str | None, int | None]:
+    try:
+        payload = json.loads(input_data)
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    context = payload.get("request_context_untrusted")
+    if not isinstance(context, dict):
+        return None, None
+    raw_offset = context.get("line_offset")
+    line_offset = raw_offset if isinstance(raw_offset, int) and raw_offset > 0 else None
+    snippet = context.get("code_snippet")
+    if isinstance(snippet, str) and snippet.strip():
+        return snippet.strip()[:1800], line_offset
+    context_pack = context.get("context_pack")
+    if isinstance(context_pack, dict):
+        windows = context_pack.get("focus_windows") or []
+        chunks = [
+            str(window.get("code") or "")
+            for window in windows
+            if isinstance(window, dict) and str(window.get("code") or "").strip()
+        ]
+        if chunks:
+            return "\n".join(chunks).strip()[:1800], line_offset
+    return None, line_offset
+
+
+def _deterministic_fix_step(
+    source_code: str | None,
+    fixed_code: str | None,
+    line_offset: int | None,
+) -> str | None:
+    if not source_code or not fixed_code:
+        return None
+    source_lines = [line.rstrip() for line in source_code.splitlines()]
+    fixed_lines = [line.rstrip() for line in fixed_code.splitlines()]
+    matcher = difflib.SequenceMatcher(
+        a=[line.strip() for line in source_lines],
+        b=[line.strip() for line in fixed_lines],
+        autojunk=False,
+    )
+    changes = [opcode for opcode in matcher.get_opcodes() if opcode[0] != "equal"]
+    if not changes:
+        return None
+    base_line = line_offset or 1
+    if len(changes) == 1:
+        tag, i1, i2, j1, j2 = changes[0]
+        if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 1:
+            old = source_lines[i1].strip()
+            new = fixed_lines[j1].strip()
+            if old != new and old and new:
+                return f"Thay đổi dòng {base_line + i1} từ {old} thành {new} để khắc phục lỗi đã nêu."
+        if tag == "replace" and i1 < i2:
+            labels = ", ".join(str(base_line + index) for index in range(i1, i2))
+            return f"Thay đổi nội dung các dòng {labels} theo bản mã đã sửa để khắc phục lỗi đã nêu."
+        if tag == "insert":
+            inserted = " ".join(line.strip() for line in fixed_lines[j1:j2] if line.strip())
+            if inserted:
+                return f"Bổ sung nội dung {inserted} vào dòng {base_line + i1} để khắc phục lỗi đã nêu."
+        if tag == "delete" and i1 < i2:
+            labels = ", ".join(str(base_line + index) for index in range(i1, i2))
+            return f"Loại bỏ nội dung tại dòng {labels} theo bản mã đã sửa để khắc phục lỗi đã nêu."
+    line_numbers: set[int] = set()
+    for tag, i1, i2, _, _ in changes:
+        if i2 > i1:
+            line_numbers.update(base_line + index for index in range(i1, i2))
+        elif tag == "insert":
+            line_numbers.add(base_line + i1)
+    if line_numbers:
+        labels = ", ".join(str(number) for number in sorted(line_numbers)[:5])
+        return f"Thay đổi nội dung tại các dòng {labels} theo bản mã đã sửa để khắc phục lỗi đã nêu."
+    return None
+
+
+def _clean_repaired_step(text: str) -> str:
+    cleaned = text.strip().strip('"').strip()
+    for _ in range(2):
+        updated = _STEP_REPAIR_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned.replace("`", "").replace("~~~", "").strip()
+
+
+def _repair_step_violation_flags(violations: list[str]) -> tuple[bool, bool, bool]:
+    joined = " ".join(violations).casefold()
+    needs_translation = "tiếng việt" in joined and any(
+        token in joined for token in ("không phải", "chưa phải", "tiếng anh")
+    )
+    needs_expand = "quá ngắn" in joined or "hoặc rỗng" in joined
+    needs_clean = "tên khóa" in joined or "chép lại" in joined
+    return needs_translation, needs_expand, needs_clean
+
+
+async def _rewrite_step_in_vietnamese(
+    client: httpx.AsyncClient,
+    *,
+    endpoint: str,
+    headers: dict[str, str],
+    cfg: LLMConfig,
+    title: str,
+    current: str,
+    violations: list[str],
+    other_steps: list[str],
+    source_code: str | None = None,
+    fixed_code: str | None = None,
+) -> str | None:
+    needs_translation, needs_expand, needs_clean = _repair_step_violation_flags(violations)
+    current_text = (current or "").strip()
+    code_like_current = bool(current_text) and bool(_CODE_LIKE_STEP_RE.search(current_text))
+    if code_like_current:
+        needs_translation = False
+        needs_clean = True
+    if needs_translation and not needs_expand and current_text:
+        system_prompt = (
+            "Bạn dịch một bước hướng dẫn gỡ lỗi sang tiếng Việt có dấu. Giữ nguyên mọi chi tiết kỹ thuật, tên hàm và ý nghĩa; "
+            "viết thành 1 câu tiếng Việt hoàn chỉnh, không thêm tiêu đề hay đánh số, không dùng backtick hay khối code. "
+            "Chỉ trả JSON {\"step\": \"...\"}."
+        )
+        user_prompt = f"Viết lại bước '{title}' sau thành tiếng Việt có dấu: {current_text}"
+    else:
+        role_instruction = _STEP_ROLE_INSTRUCTIONS.get(title, "Viết đúng vai trò của bước.")
+        reasons: list[str] = []
+        if needs_expand:
+            reasons.append("bước này quá ngắn hoặc chỉ có tiêu đề, hãy viết câu đầy đủ theo vai trò")
+        if needs_translation:
+            reasons.append("bước này chưa phải tiếng Việt có dấu, hãy dịch và viết lại bằng tiếng Việt")
+        if needs_clean or not reasons:
+            reasons.append("nội dung hiện tại chưa hợp lệ hoặc lặp lại hướng dẫn, hãy viết lại nội dung đúng vai trò")
+        display_current = "(nội dung hiện tại không hợp lệ, hãy viết lại từ đầu)" if needs_clean else (current_text or "(trống)")
+        parts = [
+            f"Vai trò bước: {title}",
+            f"Nội dung hiện tại: {display_current}",
+            f"Yêu cầu vai trò: {role_instruction}",
+            "Lỗi cần khắc phục: " + "; ".join(reasons) + ".",
+        ]
+        if other_steps:
+            parts.append("Các bước khác để tham khảo:\n" + "\n".join(other_steps))
+        if title == "Hướng sửa" and source_code and fixed_code:
+            parts.append(
+                "Mã gốc:\n"
+                + source_code
+                + "\nMã đã sửa:\n"
+                + fixed_code
+                + "\nHãy chỉ mô tả thay đổi nhỏ nhất từ mã gốc sang mã đã sửa, không tự đề xuất cách khác."
+            )
+        system_prompt = (
+            "Bạn viết nội dung một bước hướng dẫn gỡ lỗi bằng tiếng Việt có dấu. Viết đúng vai trò của bước, thành 1–2 câu văn xuôi "
+            "hoàn chỉnh và cụ thể; toàn bộ câu trả lời phải là tiếng Việt có dấu kể cả khi nội dung hiện tại bằng tiếng Anh; "
+            "không nhắc tên khóa nội bộ, không chép lại câu hướng dẫn hệ thống; không thêm tiêu đề, số thứ tự, backtick hay khối code; "
+            "chỉ dùng thông tin trong dữ liệu được cung cấp, không bịa thêm. Chỉ trả JSON {\"step\": \"...\"}."
+        )
+        user_prompt = "\n\n".join(parts)
+
+    schema = {
+        "type": "object",
+        "properties": {"step": {"type": "string"}},
+        "required": ["step"],
+        "additionalProperties": False,
+    }
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    num_predict = 180
+    if cfg.provider == "ollama":
+        payload: dict = {
+            "model": cfg.model,
+            "messages": messages,
+            "format": schema,
+            "stream": False,
+            "keep_alive": "15m",
+            "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": cfg.num_ctx},
+        }
+    else:
+        payload = {
+            "model": cfg.model,
+            "messages": messages,
+            "temperature": 0.1,
+            "max_tokens": num_predict,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "vietnamese_step", "strict": True, "schema": schema},
+            },
+        }
+    post_kwargs: dict = {"json": payload}
+    if headers:
+        post_kwargs["headers"] = headers
+    response = await client.post(endpoint, **post_kwargs)
+    response.raise_for_status()
+    data = response.json()
+    if cfg.provider == "ollama":
+        if data.get("done_reason") == "length":
+            logger.warning("llm_step_repair_truncated provider=%s", cfg.provider)
+            return None
+        content = data.get("message", {}).get("content")
+    else:
+        choices = data.get("choices") or []
+        if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length":
+            logger.warning("llm_step_repair_truncated provider=%s", cfg.provider)
+            return None
+        content = choices[0].get("message", {}).get("content") if choices and isinstance(choices[0], dict) else None
+    if not isinstance(content, str) or not content.strip():
+        logger.warning("llm_step_repair_empty provider=%s", cfg.provider)
+        return None
+    rewritten = _StepRewriteDraft.model_validate_json(_extract_json_content(content))
+    cleaned = _clean_repaired_step(rewritten.step)
+    if not cleaned:
+        logger.warning("llm_step_repair_bad_count provider=%s expected=1 got=0", cfg.provider)
+        return None
+    return cleaned
 
 
 async def check_llm_health(cfg: LLMConfig | None = None) -> tuple[str, str, str]:
@@ -330,7 +624,7 @@ async def request_analysis_notes(
             "format": response_schema,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"temperature": 0.1, "num_predict": num_predict},
+            "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": cfg.num_ctx},
         }
     else:
         endpoint = _openai_chat_url(cfg.base_url)
@@ -466,7 +760,7 @@ async def request_guidance(
             "format": response_schema,
             "stream": False,
             "keep_alive": "15m",
-            "options": {"temperature": initial_temp, "num_predict": num_predict},
+            "options": {"temperature": initial_temp, "num_predict": num_predict, "num_ctx": cfg.num_ctx},
         }
     else:
         endpoint = _openai_chat_url(cfg.base_url)
@@ -489,11 +783,16 @@ async def request_guidance(
     headers = _build_auth_headers(cfg)
     use_json_object_fallback = False
     effective_max_attempts = max(1, max_attempts)
+    # max_attempts=1 only means guardrail retries are deferred to the graph validator;
+    # malformed/truncated JSON still needs internal retries because there is no draft to validate.
+    max_loop_attempts = (
+        max(effective_max_attempts, MAX_ATTEMPTS) if defer_validation_retry else effective_max_attempts
+    )
 
     try:
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(timeout=timeout) as client:
-                for attempt in range(effective_max_attempts):
+                for attempt in range(max_loop_attempts):
                     effective_attempt = max(attempt, retry_attempt)
                     temp = 0.1 if effective_attempt == 0 else min(0.65, 0.25 + 0.15 * effective_attempt)
                     if cfg.provider == "ollama":
@@ -525,9 +824,17 @@ async def request_guidance(
                         response.raise_for_status()
                         data = response.json()
                         if cfg.provider == "ollama":
+                            if isinstance(data, dict) and data.get("done_reason") == "length":
+                                raise ValueError(f"{provider_name} output hit num_predict limit")
                             content = data.get("message", {}).get("content")
                         else:
                             choices = data.get("choices") or []
+                            if (
+                                choices
+                                and isinstance(choices[0], dict)
+                                and choices[0].get("finish_reason") == "length"
+                            ):
+                                raise ValueError(f"{provider_name} output hit max_tokens limit")
                             content = (
                                 choices[0].get("message", {}).get("content")
                                 if choices and isinstance(choices[0], dict)
@@ -550,6 +857,88 @@ async def request_guidance(
                                 "|".join(violations),
                             )
                             if defer_validation_retry and effective_max_attempts == 1:
+                                bad_indices = _step_text_violation_indices(
+                                    violations,
+                                    step_count=len(draft.steps),
+                                )
+                                if draft.steps and bad_indices:
+                                    titles = _STEP_TITLES_BY_COUNT.get(
+                                        len(draft.steps),
+                                        tuple(f"Bước {number}" for number in range(1, len(draft.steps) + 1)),
+                                    )
+                                    source_code, line_offset = _extract_repair_source(input_data)
+                                    raw_fixed_code = getattr(draft, "suggested_code", None) if allow_code else None
+                                    fixed_code = (
+                                        raw_fixed_code.strip()[:1800]
+                                        if isinstance(raw_fixed_code, str) and raw_fixed_code.strip()
+                                        else None
+                                    )
+                                    other_steps = [
+                                        f"- {titles[position] if position < len(titles) else f'Bước {position + 1}'}: "
+                                        f"{content.strip()[:400]}"
+                                        for position, content in enumerate(draft.steps)
+                                        if position not in bad_indices
+                                    ]
+                                    repaired_subset: list[str] | None = []
+                                    try:
+                                        for index in bad_indices:
+                                            step_violations = [
+                                                violation
+                                                for violation in violations
+                                                if re.match(rf"^\s*Bước\s+{index + 1}\b", violation)
+                                            ]
+                                            title = titles[index] if index < len(titles) else f"Bước {index + 1}"
+                                            current = draft.steps[index]
+                                            _, needs_expand, _ = _repair_step_violation_flags(
+                                                step_violations or violations
+                                            )
+                                            repaired: str | None = None
+                                            if title == "Hướng sửa" and (
+                                                needs_expand or _CODE_LIKE_STEP_RE.search(current)
+                                            ):
+                                                repaired = _deterministic_fix_step(source_code, fixed_code, line_offset)
+                                            if not repaired:
+                                                repaired = await _rewrite_step_in_vietnamese(
+                                                    client,
+                                                    endpoint=endpoint,
+                                                    headers=headers,
+                                                    cfg=cfg,
+                                                    title=title,
+                                                    current=current,
+                                                    violations=step_violations or violations,
+                                                    other_steps=other_steps,
+                                                    source_code=source_code,
+                                                    fixed_code=fixed_code,
+                                                )
+                                            if not repaired:
+                                                repaired_subset = None
+                                                break
+                                            repaired_subset.append(repaired)
+                                    except (TimeoutError, httpx.TimeoutException):
+                                        raise
+                                    except Exception as error:
+                                        logger.warning(
+                                            "llm_step_repair_failed provider=%s error_type=%s",
+                                            cfg.provider,
+                                            type(error).__name__,
+                                        )
+                                        repaired_subset = None
+                                    if repaired_subset:
+                                        merged_steps = list(draft.steps)
+                                        for index, repaired in zip(bad_indices, repaired_subset, strict=True):
+                                            merged_steps[index] = repaired
+                                        candidate = draft.model_copy(update={"steps": merged_steps})
+                                        remaining_violations = output_validator(candidate)
+                                        if not remaining_violations:
+                                            return candidate
+                                        logger.warning(
+                                            "llm_step_repair_rejected provider=%s violations=%s",
+                                            cfg.provider,
+                                            "|".join(remaining_violations),
+                                        )
+                                        draft = candidate
+                                    else:
+                                        logger.warning("llm_step_repair_unavailable provider=%s", cfg.provider)
                                 return draft
                             if attempt == effective_max_attempts - 1:
                                 raise AIServiceError(
@@ -630,39 +1019,40 @@ async def request_guidance(
                             raise AIServiceError(hint) from None
                         if status_code not in (408, 429, 500, 502, 503, 504):
                             raise AIServiceError(f"{provider_name} từ chối yêu cầu chẩn đoán.") from None
-                        if attempt == effective_max_attempts - 1:
+                        if attempt == max_loop_attempts - 1:
                             raise AIServiceError(f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).") from None
                     except (ValueError, ValidationError) as error:
                         logger.warning(
-                            "llm_malformed_output provider=%s attempt=%s error_type=%s",
+                            "llm_malformed_output provider=%s attempt=%s error_type=%s detail=%s",
                             cfg.provider,
                             attempt + 1,
                             type(error).__name__,
+                            str(error).splitlines()[0][:160],
                         )
-                        if attempt == effective_max_attempts - 1:
+                        if attempt == max_loop_attempts - 1:
                             raise AIServiceError(
                                 f"{provider_name} trả về nội dung không đúng cấu trúc yêu cầu.",
                                 status_code=502,
                                 error_code="AI_INVALID_RESPONSE",
                             ) from None
                         schema_note = (
-                            f"\n\nYÊU CẦU SỬA CẤU TRÚC JSON: Phản hồi trước bị cắt ngắn, thiếu khóa hoặc sai số phần tử trong steps "
+                            f"YÊU CẦU SỬA CẤU TRÚC JSON: Phản hồi trước bị cắt ngắn, thiếu khóa hoặc sai số phần tử trong steps "
                             f"(bắt buộc đúng {step_count} phần tử chuỗi ngắn gọn mỗi phần tử 1–2 câu, không bọc code block trong steps"
                             + (", và phải có suggested_code hợp lệ" if allow_code else "")
-                            + "). Hãy viết thật súc tích và đóng đủ JSON."
+                            + f"). Hãy viết thật súc tích, đóng đủ JSON và xuất lại duy nhất JSON hợp lệ với đúng {step_count} phần tử chuỗi ngắn gọn trong steps"
+                            + (', "suggested_code", và "reference_ids"' if allow_code else ' và "reference_ids"')
+                            + ", không thêm bước thừa và không để JSON bị cắt ngang."
                         )
-                        payload["messages"] = [
-                            {"role": "system", "content": base_instructions + schema_note},
-                            {"role": "user", "content": input_data},
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"Hãy xuất lại duy nhất JSON hợp lệ với đúng {step_count} phần tử chuỗi ngắn gọn trong steps"
-                                    + (', "suggested_code", và "reference_ids"' if allow_code else ' và "reference_ids"')
-                                    + ", không thêm bước thừa và không để JSON bị cắt ngang."
-                                ),
-                            },
-                        ]
+                        # Keep the system prompt stable and append the correction as a trailing user message
+                        # so Ollama can reuse the cached prompt prefix on retries.
+                        payload["messages"] = [*base_messages, {"role": "user", "content": schema_note}]
+                        if "limit" in str(error).lower():
+                            if cfg.provider == "ollama":
+                                current_limit = int(payload.get("options", {}).get("num_predict", num_predict))
+                                payload.setdefault("options", {})["num_predict"] = min(current_limit + 250, 1400)
+                            else:
+                                current_limit = int(payload.get("max_tokens", num_predict))
+                                payload["max_tokens"] = min(current_limit + 250, 1400)
 
                     await asyncio.sleep(0.2 * (attempt + 1))
     except (TimeoutError, httpx.TimeoutException):

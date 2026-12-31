@@ -79,7 +79,7 @@ export class ContextCollector {
       vscode.workspace.asRelativePath(document.uri, false),
       document.uri
     );
-    const { code, scopeMode, startLine, endLine, selectionRange } =
+    const { code, scopeMode, startLine, endLine, selectionRange, cursorLine } =
       this.extractCodeScope(editor);
     const collectDiags = options.autoCollectDiagnostics !== false;
     const diagnostics = collectDiags
@@ -98,6 +98,7 @@ export class ContextCollector {
           start_line: startLine,
           end_line: endLine,
           document_version: document.version,
+          ...(cursorLine !== undefined ? { cursor_line: cursorLine } : {}),
         },
         selectionRange,
       },
@@ -184,6 +185,14 @@ export class ContextCollector {
                   doc.lineCount
                 )
               : [];
+            const activeCursorLine =
+              activeEditor && activeEditor.document.uri.toString() === doc.uri.toString()
+                ? (activeEditor.selection.active?.line ??
+                    activeEditor.selection.end?.line ??
+                    activeEditor.selection.start?.line)
+                : undefined;
+            const activeCursorLine1Based =
+              activeCursorLine !== undefined ? activeCursorLine + 1 : undefined;
             return {
               ok: true,
               data: {
@@ -196,6 +205,9 @@ export class ContextCollector {
                   start_line: 1,
                   end_line: doc.lineCount,
                   document_version: doc.version,
+                  ...(activeCursorLine1Based !== undefined
+                    ? { cursor_line: activeCursorLine1Based }
+                    : {}),
                 },
                 selectionRange: null,
               },
@@ -221,7 +233,7 @@ export class ContextCollector {
       vscode.workspace.asRelativePath(document.uri, false),
       document.uri
     );
-    const { code, scopeMode, startLine, endLine } = this.extractCodeScope(editor);
+    const { code, scopeMode, startLine, endLine, cursorLine } = this.extractCodeScope(editor);
     const collectDiags = options.autoCollectDiagnostics !== false;
     const errorCount = collectDiags
       ? vscode.languages
@@ -242,6 +254,7 @@ export class ContextCollector {
       language: document.languageId,
       error_count: errorCount,
       line_count: code.split(/\r?\n/).length,
+      ...(cursorLine !== undefined ? { cursor_line: cursorLine } : {}),
     };
   }
 
@@ -251,9 +264,12 @@ export class ContextCollector {
     startLine: number;
     endLine: number;
     selectionRange: vscode.Range | null;
+    cursorLine: number | undefined;
   } {
     const document = editor.document;
     const selection = editor.selection;
+    const activeLine = selection.active?.line ?? selection.end?.line ?? selection.start?.line;
+    const cursorLine = activeLine !== undefined ? activeLine + 1 : undefined;
 
     if (!selection.isEmpty) {
       const range = new vscode.Range(selection.start, selection.end);
@@ -263,6 +279,7 @@ export class ContextCollector {
         startLine: selection.start.line + 1,
         endLine: selection.end.line + 1,
         selectionRange: range,
+        cursorLine,
       };
     }
 
@@ -272,6 +289,7 @@ export class ContextCollector {
       startLine: 1,
       endLine: document.lineCount,
       selectionRange: null,
+      cursorLine,
     };
   }
 

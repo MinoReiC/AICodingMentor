@@ -171,7 +171,7 @@ async def run_uc_e2e(client: httpx.AsyncClient, env: dict[str, str]) -> dict:
     r_413 = await client.post(
         f"{BACKEND_URL}/api/v1/debug/analyze",
         headers={"X-Client-Id": client_a},
-        json={**base, "request_id": str(uuid4()), "code": "a = 1\n" * 25000, "selected_level": "BASIC_HINT"},
+        json={**base, "request_id": str(uuid4()), "code": "a = 1\n" * 100000, "selected_level": "BASIC_HINT"},
     )
     assert r_413.status_code == 413
     assert r_413.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"

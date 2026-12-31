@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import math
 import os
 import re
 import zipfile
@@ -16,7 +17,8 @@ from dotenv import dotenv_values
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
-SEED_DIRECTORY = Path(__file__).resolve().parents[1] / "knowledge" / "seed"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SEED_DIRECTORY = PROJECT_ROOT / "knowledge" / "seed"
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,50 @@ class RagUnavailableError(RuntimeError):
 def _config_value(key: str, default: str) -> str:
     config = {**dotenv_values(ENV_FILE, interpolate=False), **os.environ}
     return (config.get(key) or "").strip() or default
+
+
+def _resolve_data_path(raw: str) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+class _VectorList(list):
+    def tolist(self) -> list[list[float]]:
+        return [list(vector) for vector in self]
+
+
+class _HashedLexicalEmbedder:
+    """Offline hashed bag-of-token embedding fallback when sentence-transformers is missing."""
+
+    dimension = 384
+    _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+    def encode(
+        self,
+        texts: list[str],
+        *,
+        batch_size: int = 32,
+        normalize_embeddings: bool = True,
+        convert_to_numpy: bool = True,
+        show_progress_bar: bool = False,
+    ) -> _VectorList:
+        vectors = _VectorList()
+        for text in texts:
+            vector = [0.0] * self.dimension
+            counts: dict[str, int] = {}
+            for token in self._TOKEN_RE.findall((text or "").lower()):
+                counts[token] = counts.get(token, 0) + 1
+            for token, count in counts.items():
+                digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+                bucket = int.from_bytes(digest[:4], "little") % self.dimension
+                sign = 1.0 if digest[4] & 1 else -1.0
+                vector[bucket] += sign * (1.0 + math.log(count))
+            if normalize_embeddings:
+                norm = math.sqrt(sum(value * value for value in vector))
+                if norm > 0:
+                    vector = [value / norm for value in vector]
+            vectors.append(vector)
+        return vectors
 
 
 def configured_top_k() -> int:
@@ -160,13 +206,26 @@ class RagService:
     def failure_code(self) -> str | None:
         return self._failure_code
 
+    def _load_embedder(self, model_name: str, sentence_cache: Path) -> Any:
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            return SentenceTransformer(
+                model_name,
+                cache_folder=str(sentence_cache),
+                device="cpu",
+            )
+        except Exception as error:
+            logger.warning("rag_embedding_fallback failure_type=%s", type(error).__name__)
+            return _HashedLexicalEmbedder()
+
     def initialize(self) -> None:
         if self._ready:
             return
 
         try:
-            model_cache = Path(_config_value("HF_HOME", "D:/RAG_AI_MENTOR/hf_cache"))
-            sentence_cache = Path(
+            model_cache = _resolve_data_path(_config_value("HF_HOME", ".rag_data/hf_cache"))
+            sentence_cache = _resolve_data_path(
                 _config_value(
                     "SENTENCE_TRANSFORMERS_HOME",
                     str(model_cache / "sentence-transformers"),
@@ -179,15 +238,10 @@ class RagService:
             os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
             import chromadb
-            from sentence_transformers import SentenceTransformer
 
             model_name = _config_value("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-            model = SentenceTransformer(
-                model_name,
-                cache_folder=str(sentence_cache),
-                device="cpu",
-            )
-            persistent_path = Path(_config_value("CHROMA_PATH", "D:/RAG_AI_MENTOR/chroma_db"))
+            model = self._load_embedder(model_name, sentence_cache)
+            persistent_path = _resolve_data_path(_config_value("CHROMA_PATH", ".rag_data/chroma_db"))
             persistent_path.mkdir(parents=True, exist_ok=True)
             client = chromadb.PersistentClient(path=str(persistent_path))
             collection = client.get_or_create_collection(
@@ -334,8 +388,10 @@ class RagService:
             "file", "code", "error", "lỗi", "của", "trong", "khi", "chạy", "đoạn",
             "này", "hãy", "phân", "tích", "theo", "cấp", "hướng", "dẫn", "đã", "chọn",
             "tôi", "gặp", "def", "return", "var", "let", "const", "int", "void",
+            "giúp", "mình", "sửa", "hết", "các", "và", "là", "bị", "cho", "với",
+            "tại", "sao", "như", "thế", "nào", "để", "tìm", "xem", "kiểm", "tra",
         }
-        raw = re.findall(r"[A-Za-z0-9_+#.-]{2,}", query.lower())
+        raw = re.findall(r"[\w+#.-]{2,}", query.lower())
         tokens: set[str] = set()
         for token in raw:
             for part in re.split(r"[.\-_/]+", token):
@@ -425,6 +481,7 @@ class RagService:
             )
 
         embedding = self._encode([query[:4000]])[0]
+        using_hashed = isinstance(self._embedder, _HashedLexicalEmbedder)
         for scope_name, scope_filter in scopes:
             results = self._collection.query(
                 query_embeddings=[embedding],
@@ -436,7 +493,9 @@ class RagService:
             documents = results.get("documents", [[]])[0]
             metadatas = results.get("metadatas", [[]])[0]
             distances = results.get("distances", [[]])[0]
-            max_distance = 1.25 if (scope_name == "USER" and analysis_mode == "BUSINESS_DOCS") else 0.9
+            max_distance = 1.05 if using_hashed else (
+                1.25 if (scope_name == "USER" and analysis_mode == "BUSINESS_DOCS") else 0.9
+            )
             for chunk_id, text, metadata, distance in zip(ids, documents, metadatas, distances, strict=True):
                 distance_value = float(distance)
                 if not text or not metadata or distance_value > max_distance:
@@ -450,7 +509,10 @@ class RagService:
                     analysis_mode=analysis_mode,
                 )
                 if not (scope_name == "USER" and analysis_mode == "BUSINESS_DOCS"):
-                    if distance_value > 0.8 and relevance < 0.32:
+                    if using_hashed:
+                        if relevance < 0.18:
+                            continue
+                    elif distance_value > 0.8 and relevance < 0.32:
                         continue
                 dedupe_key = self._dedupe_key(text, metadata)
                 candidate = {

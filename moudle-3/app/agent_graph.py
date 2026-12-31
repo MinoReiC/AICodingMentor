@@ -156,6 +156,8 @@ async def run_mentor_agent_graph(
         if remaining <= 0.1:
             raise raise_timeout_error(total_budget)
 
+        # Keep the system prompt stable across retries so the provider can reuse its prompt prefix;
+        # validator violations travel in correction_message as a trailing user message.
         addendum = build_mentor_graph_addendum(
             level=state.get("level") or "Level 2",
             analysis_mode=state.get("analysis_mode") or "STANDARD",
@@ -164,7 +166,6 @@ async def run_mentor_agent_graph(
             recurring_mistakes=list(state.get("recurring_mistakes") or []),
             user_hypothesis=state.get("user_hypothesis"),
             has_runtime_state=bool(state.get("has_runtime_state")),
-            validation_feedback=list(state.get("violations") or []),
         )
         full_instructions = "\n".join(
             line

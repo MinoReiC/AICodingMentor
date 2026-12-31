@@ -34,7 +34,8 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-90}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-170}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
       CHROMA_PATH: /data/chroma_db
       HF_HOME: /data/hf_cache
       SENTENCE_TRANSFORMERS_HOME: /data/hf_cache/sentence-transformers
@@ -73,7 +74,7 @@ services:
       SQLITE_FALLBACK_PATH: /app/mentor_local.db
       ENABLE_HISTORY_STORAGE: "true"
       AI_ENGINE_URL: http://ai-engine:8001
-      AI_TIMEOUT_SECONDS: "${BACKEND_AI_TIMEOUT_SECONDS:-95}"
+      AI_TIMEOUT_SECONDS: "${BACKEND_AI_TIMEOUT_SECONDS:-175}"
       MOCK_AI_MODE: "${MOCK_AI_MODE:-false}"
       UPLOAD_DIR: /app/uploads
     depends_on:

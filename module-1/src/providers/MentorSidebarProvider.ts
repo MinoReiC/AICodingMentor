@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import {
+  checkCodeLineLimit,
+  describePayloadLimit,
   isApiClientError,
   MAX_PAYLOAD_BYTES,
   MentorApiClient,
@@ -1108,13 +1110,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     } = params;
 
     const maxCodeLines = this.apiClient.getMaxCodeLines();
-    const codeLineCount = code ? code.split(/\r?\n/).length : 0;
-    if (codeLineCount > maxCodeLines) {
+    const lineLimitWarning = checkCodeLineLimit(
+      code,
+      fileContext.scope_mode,
+      maxCodeLines
+    );
+    if (lineLimitWarning) {
       this.isLoading = false;
       this.loadingPhase = '';
-      const warningText =
-        `Đoạn code đang chọn/mở có ${codeLineCount.toLocaleString('en-US')} dòng, vượt quá giới hạn ${maxCodeLines.toLocaleString('en-US')} dòng. ` +
-        `Vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) trước khi gửi.`;
+      const warningText = lineLimitWarning;
       void vscode.window.showWarningMessage(warningText);
       this.messages.push({
         id: randomUUID(),
@@ -1157,7 +1161,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       this.isLoading = false;
       this.loadingPhase = '';
       const warningText =
-        `Cảnh báo kích thước gói tin (${payloadBytes.toLocaleString('en-US')} bytes vượt giới hạn 100 KB / ${MAX_PAYLOAD_BYTES.toLocaleString('en-US')} bytes). ` +
+        `Cảnh báo kích thước gói tin (${payloadBytes.toLocaleString('en-US')} bytes vượt giới hạn ${describePayloadLimit()}). ` +
         `Đã dừng gửi: vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) thay vì gửi toàn bộ file.`;
       void vscode.window.showWarningMessage(warningText);
       this.messages.push({

@@ -32,6 +32,7 @@ export interface FileContext {
   start_line: number;
   end_line: number;
   document_version: number;
+  cursor_line?: number;
 }
 
 export interface AnalyzeDebugRequest {
@@ -144,6 +145,7 @@ export interface ContextPreview {
   language: string;
   error_count: number;
   line_count: number;
+  cursor_line?: number;
 }
 
 export type HealthLevel = 'mock' | 'checking' | 'healthy' | 'degraded' | 'unhealthy';

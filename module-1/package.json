@@ -89,15 +89,15 @@
         },
         "aiCodingMentor.requestTimeoutMs": {
           "type": "number",
-          "default": 105000,
+          "default": 190000,
           "minimum": 1000,
           "description": "HTTP request timeout in milliseconds for analyze requests."
         },
         "aiCodingMentor.maxCodeLines": {
           "type": "number",
-          "default": 300,
+          "default": 2000,
           "minimum": 1,
-          "description": "Maximum number of code lines allowed per debug request before prompting for a smaller selection."
+          "description": "Maximum number of lines allowed for a full active-file (ACTIVE_FILE) debug request. Selections (SELECTION) are capped at 300 lines; long files are summarized and windowed by the AI engine."
         },
         "aiCodingMentor.includeTerminalByDefault": {
           "type": "boolean",

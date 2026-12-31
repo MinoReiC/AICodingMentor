@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     enable_history_storage: bool = True
 
     ai_engine_url: str = "http://localhost:8001"
-    ai_timeout_seconds: float = 95.0
+    ai_timeout_seconds: float = 175.0
     module3_internal_token: str = ""
     mock_ai_mode: bool = True
 
@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     admin_api_key: str = ""
     upload_dir: str = "./uploads"
 
-    max_debug_payload_bytes: int = 100 * 1024
+    max_debug_payload_bytes: int = 512 * 1024
     max_document_bytes: int = 10 * 1024 * 1024
 
     @model_validator(mode="after")

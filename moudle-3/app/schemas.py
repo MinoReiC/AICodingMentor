@@ -48,6 +48,7 @@ class DiagnoseRequest(BaseModel):
     raw_diagnostics: list[dict] = Field(default_factory=list)
     terminal_log: str | None = None
     conversation_history: list[HistoryMessage] = Field(default_factory=list)
+    cursor_line: LineNumber | None = None
     execution_trace: dict | None = None
     debug_runtime_state: dict[str, Any] | None = None
     user_hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1500)] | None = None

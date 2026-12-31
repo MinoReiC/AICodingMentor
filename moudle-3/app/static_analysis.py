@@ -38,6 +38,14 @@ ASSIGNMENT_NODES = {
     "augmented_assignment",
 }
 
+# Large enough that 1000-2500 line single files parse without hitting the guard.
+MAX_AST_NODES = 60000
+MAX_SYMBOLS = 300
+MAX_CONTROL_FLOW = 200
+MAX_ASSIGNMENTS = 200
+MAX_ISSUES = 50
+MAX_LOOP_BODY_NODES = 5000
+
 
 def _absolute_line(line_offset: int | None, row: int) -> int | None:
     return line_offset + row if line_offset is not None else None
@@ -236,6 +244,334 @@ def analyze_source(
     seen_loop_mutations: set[tuple[str, int, str]] = set()
     _py_mutating_methods = {"remove", "pop", "clear", "append", "insert", "extend"}
 
+    def _node_text(node: Any) -> str:
+        return node.text.decode("utf-8", errors="replace").strip() if node is not None else ""
+
+    def _python_call_args(call_node: Any) -> list[Any]:
+        args = call_node.child_by_field_name("arguments")
+        if args is None:
+            return []
+        return [child for child in args.named_children if child.type != "comment"]
+
+    def _len_call_target(expr: Any) -> str | None:
+        if expr is None or expr.type != "call" or _node_text(expr.child_by_field_name("function")) != "len":
+            return None
+        args = _python_call_args(expr)
+        if len(args) != 1 or args[0].type != "identifier":
+            return None
+        return _node_text(args[0]) or None
+
+    def _range_len_bounds(for_node: Any) -> tuple[str, int] | None:
+        """Match range(len(x)) or range(len(x) + k) and return (x, k)."""
+        right = for_node.child_by_field_name("right")
+        if right is None or right.type != "call" or _node_text(right.child_by_field_name("function")) != "range":
+            return None
+        args = _python_call_args(right)
+        if len(args) == 2 and _node_text(args[0]) == "0":
+            args = args[1:]
+        if len(args) != 1:
+            return None
+        stop = args[0]
+        direct = _len_call_target(stop)
+        if direct:
+            return direct, 0
+        if stop.type == "binary_operator":
+            left = stop.child_by_field_name("left")
+            right_operand = stop.child_by_field_name("right")
+            if left is None or right_operand is None:
+                return None
+            op = left.next_sibling
+            while op is not None and op.type == "comment":
+                op = op.next_sibling
+            op_text = _node_text(op) if op is not None else ""
+            if op_text != "+":
+                return None
+            if right_operand.type == "integer" and _len_call_target(left):
+                len_side, num_side = left, right_operand
+            elif left.type == "integer" and _len_call_target(right_operand):
+                len_side, num_side = right_operand, left
+            else:
+                return None
+            try:
+                extra = int(_node_text(num_side))
+            except ValueError:
+                return None
+            target = _len_call_target(len_side)
+            if target and extra >= 1:
+                return target, extra
+        return None
+
+    def _python_index_offset(index_node: Any, loop_var: str) -> tuple[str, int] | None:
+        """Return (direction, offset) for x[i], x[i + k] or x[i - k]."""
+        if index_node is None:
+            return None
+        if index_node.type == "identifier":
+            return ("+", 0) if _node_text(index_node) == loop_var else None
+        if index_node.type != "binary_operator":
+            return None
+        left = index_node.child_by_field_name("left")
+        index_right = index_node.child_by_field_name("right")
+        if left is None or index_right is None:
+            return None
+        operator = left.next_sibling
+        while operator is not None and operator.type == "comment":
+            operator = operator.next_sibling
+        op_text = _node_text(operator) if operator is not None else ""
+        if (
+            op_text in {"+", "-"}
+            and left.type == "identifier"
+            and _node_text(left) == loop_var
+            and index_right.type == "integer"
+        ):
+            try:
+                offset = int(_node_text(index_right))
+            except ValueError:
+                return None
+            if offset >= 1:
+                return op_text, offset
+        return None
+
+    def _subscript_is_guarded(node: Any, loop_node: Any, loop_var: str) -> bool:
+        cur = node.parent
+        while cur is not None and cur is not loop_node:
+            if cur.type in {"if_statement", "conditional_expression", "while_statement"}:
+                cond = cur.child_by_field_name("condition")
+                if cond is not None and not (
+                    cond.start_byte <= node.start_byte and node.end_byte <= cond.end_byte
+                ):
+                    cond_text = _node_text(cond)
+                    if (
+                        re.search(rf"\b{re.escape(loop_var)}\b", cond_text)
+                        and re.search(r"[<>]=?", cond_text)
+                        and re.search(r"\d|\blen\s*\(", cond_text)
+                    ):
+                        return True
+            cur = cur.parent
+        return False
+
+    def _inspect_python_for_index(for_node: Any) -> None:
+        if len(issues) >= MAX_ISSUES:
+            return
+        left = for_node.child_by_field_name("left")
+        if left is None or left.type != "identifier":
+            return
+        bounds = _range_len_bounds(for_node)
+        if not bounds:
+            return
+        target, extra = bounds
+        loop_var = _node_text(left)
+        body_node = for_node.child_by_field_name("body")
+        if body_node is None:
+            return
+        fn_name = _enclosing_python_function(for_node)
+        range_expr = _node_text(for_node.child_by_field_name("right"))
+        body_stack = [body_node]
+        body_visited = 0
+        while body_stack and body_visited < MAX_LOOP_BODY_NODES and len(issues) < MAX_ISSUES:
+            cur = body_stack.pop()
+            body_visited += 1
+            if cur is not body_node and cur.type in {"function_definition", "class_definition"}:
+                continue
+            if cur.type == "subscript":
+                value = cur.child_by_field_name("value")
+                index = cur.child_by_field_name("subscript")
+                if value is not None and value.type == "identifier" and _node_text(value) == target:
+                    parsed = _python_index_offset(index, loop_var)
+                    if parsed is not None:
+                        direction, offset = parsed
+                        flag = (extra > 0 and direction == "+") or (extra == 0 and offset >= 1)
+                        if flag and not _subscript_is_guarded(cur, for_node, loop_var):
+                            row, _ = cur.start_point
+                            index_expr = _node_text(cur)
+                            excess = extra if extra > 0 else offset
+                            if direction == "-":
+                                detail = (
+                                    f"Vòng lặp for {loop_var} in {range_expr} trong hàm {fn_name} nhưng lại truy cập {index_expr}: "
+                                    f"khi {loop_var} < {excess} thì chỉ số bị âm, trong Python chỉ số âm sẽ lấy nhầm phần tử tính từ cuối danh sách {target} thay vì báo lỗi."
+                                )
+                            elif extra > 0 and offset == 0:
+                                detail = (
+                                    f"Vòng lặp for {loop_var} in {range_expr} trong hàm {fn_name} chạy vượt quá độ dài {target} thêm {extra} bước "
+                                    f"nhưng vẫn truy cập {index_expr}; ở các lượt cuối chỉ số vượt quá phần tử cuối của {target} gây IndexError."
+                                )
+                            else:
+                                detail = (
+                                    f"Vòng lặp for {loop_var} in {range_expr} trong hàm {fn_name} nhưng lại truy cập {index_expr}: "
+                                    f"khi {loop_var} từ {excess} đơn vị trở lên sát cuối danh sách thì chỉ số vượt quá phần tử cuối của {target} gây IndexError."
+                                )
+                            issues.append(
+                                {
+                                    "kind": "index_out_of_range",
+                                    "symbol": fn_name,
+                                    "target": target,
+                                    "loop_var": loop_var,
+                                    "range_expr": range_expr,
+                                    "index_expr": index_expr,
+                                    "direction": "minus" if direction == "-" else "plus",
+                                    "excess": excess,
+                                    "snippet_line": row + 1,
+                                    "file_line": _absolute_line(line_offset, row),
+                                    "excerpt": source_lines[row][:200] if row < len(source_lines) else "",
+                                    "detail": detail,
+                                }
+                            )
+                            return
+            body_stack.extend(reversed(cur.children))
+
+    def _inspect_python_loop_return(loop_node: Any, is_while: bool) -> None:
+        if len(issues) >= MAX_ISSUES:
+            return
+        if is_while:
+            cond = loop_node.child_by_field_name("condition")
+            if cond is not None and _node_text(cond) in {"True", "1"}:
+                return
+        body_node = loop_node.child_by_field_name("body")
+        if body_node is None or body_node.type != "block":
+            return
+        for child in body_node.named_children:
+            if child.type == "return_statement":
+                row, _ = child.start_point
+                fn_name = _enclosing_python_function(loop_node)
+                loop_label = "while" if is_while else "for"
+                issues.append(
+                    {
+                        "kind": "return_inside_loop",
+                        "symbol": fn_name,
+                        "loop_kind": loop_label,
+                        "snippet_line": row + 1,
+                        "file_line": _absolute_line(line_offset, row),
+                        "excerpt": source_lines[row][:200] if row < len(source_lines) else "",
+                        "detail": (
+                            f"Hàm {fn_name} có lệnh return nằm trực tiếp trong thân vòng lặp {loop_label} "
+                            "nên hàm sẽ trả về ngay ở lần lặp đầu tiên và bỏ dở các phần tử còn lại; "
+                            "nếu ý định là trả về sau khi duyệt hết thì cần lùi return ra ngoài vòng lặp (giảm thụt lề)."
+                        ),
+                    }
+                )
+                return
+
+    def _condition_variable_names(condition_node: Any) -> list[str]:
+        found: list[str] = []
+        stack_cond = [condition_node]
+        while stack_cond:
+            cur = stack_cond.pop()
+            if cur.type == "identifier":
+                parent = cur.parent
+                skip = False
+                if parent is not None:
+                    if parent.type == "call" and parent.child_by_field_name("function") is cur:
+                        skip = True
+                    elif parent.type == "attribute" and parent.child_by_field_name("attribute") is cur:
+                        skip = True
+                    elif parent.type == "keyword_argument" and parent.child_by_field_name("name") is cur:
+                        skip = True
+                if not skip:
+                    name = _node_text(cur)
+                    if name and name not in found:
+                        found.append(name)
+            stack_cond.extend(cur.children)
+        return found
+
+    def _identifiers_within(node: Any) -> set[str]:
+        names: set[str] = set()
+        stack_ids = [node]
+        while stack_ids:
+            cur = stack_ids.pop()
+            if cur.type == "identifier":
+                names.add(_node_text(cur))
+            stack_ids.extend(cur.children)
+        names.discard("")
+        return names
+
+    def _root_identifier(node: Any) -> str | None:
+        cur = node
+        while cur is not None:
+            if cur.type == "identifier":
+                return _node_text(cur) or None
+            if cur.type == "attribute":
+                cur = cur.child_by_field_name("object")
+                continue
+            if cur.type == "call":
+                cur = cur.child_by_field_name("function")
+                continue
+            if cur.type == "subscript":
+                cur = cur.child_by_field_name("value")
+                continue
+            return None
+        return None
+
+    def _inspect_python_while_condition(while_node: Any) -> None:
+        if len(issues) >= MAX_ISSUES:
+            return
+        condition = while_node.child_by_field_name("condition")
+        body_node = while_node.child_by_field_name("body")
+        if condition is None or body_node is None:
+            return
+        cond_text = _node_text(condition)
+        if condition.type in {"true", "false", "none", "integer", "float", "string"} or cond_text in {
+            "True",
+            "False",
+            "None",
+            "1",
+            "0",
+        }:
+            return
+        cond_vars = _condition_variable_names(condition)
+        if not cond_vars:
+            return
+        cond_var_set = set(cond_vars)
+        modified: set[str] = set()
+        has_exit = False
+        scan_stack = [body_node]
+        scan_visited = 0
+        while scan_stack and scan_visited < MAX_LOOP_BODY_NODES:
+            cur = scan_stack.pop()
+            scan_visited += 1
+            if cur is not body_node and cur.type in {"function_definition", "class_definition", "lambda"}:
+                continue
+            if cur.type in {"break_statement", "return_statement", "raise_statement"}:
+                has_exit = True
+                break
+            if cur.type in {"assignment", "augmented_assignment", "named_expression"}:
+                left = cur.child_by_field_name("left")
+                if left is not None:
+                    modified |= _identifiers_within(left) & cond_var_set
+            elif cur.type == "for_statement":
+                left = cur.child_by_field_name("left")
+                if left is not None:
+                    modified |= _identifiers_within(left) & cond_var_set
+            elif cur.type == "delete_statement":
+                modified |= _identifiers_within(cur) & cond_var_set
+            elif cur.type == "call":
+                fn = cur.child_by_field_name("function")
+                if fn is not None and fn.type == "attribute":
+                    root = _root_identifier(fn.child_by_field_name("object"))
+                    if root in cond_var_set:
+                        modified.add(root)
+            if modified:
+                break
+            scan_stack.extend(reversed(cur.children))
+        if has_exit or modified:
+            return
+        row, _ = while_node.start_point
+        fn_name = _enclosing_python_function(while_node)
+        vars_text = ", ".join(cond_vars)
+        issues.append(
+            {
+                "kind": "while_loop_never_updates",
+                "symbol": fn_name,
+                "variables": cond_vars,
+                "snippet_line": row + 1,
+                "file_line": _absolute_line(line_offset, row),
+                "excerpt": source_lines[row][:200] if row < len(source_lines) else "",
+                "detail": (
+                    f"Vòng lặp while trong hàm {fn_name} có điều kiện phụ thuộc biến {vars_text} "
+                    "nhưng trong thân vòng lặp không có lệnh nào cập nhật các biến này và cũng không có break/return, "
+                    "nên điều kiện sẽ không bao giờ đổi và vòng lặp chạy vô hạn."
+                ),
+            }
+        )
+
     def _target_var_name(expr_node: Any) -> str | None:
         if expr_node is None:
             return None
@@ -265,7 +601,7 @@ def analyze_source(
         fn_name = _enclosing_python_function(for_node)
         body_stack = [body_node]
         body_visited = 0
-        while body_stack and body_visited < 2000 and len(issues) < 25:
+        while body_stack and body_visited < MAX_LOOP_BODY_NODES and len(issues) < MAX_ISSUES:
             cur = body_stack.pop()
             body_visited += 1
             if cur is not body_node and cur.type in {"function_definition", "class_definition"}:
@@ -307,13 +643,13 @@ def analyze_source(
                     )
             body_stack.extend(reversed(cur.children))
 
-    while stack and visited < 10000:
+    while stack and visited < MAX_AST_NODES:
         node = stack.pop()
         visited += 1
         if (
             parser_language == "python"
             and node.type in {"default_parameter", "typed_default_parameter"}
-            and len(issues) < 25
+            and len(issues) < MAX_ISSUES
         ):
             param_node = node.child_by_field_name("name")
             value_node = node.child_by_field_name("value")
@@ -335,8 +671,13 @@ def analyze_source(
                         ),
                     }
                 )
-        if parser_language == "python" and node.type == "for_statement" and len(issues) < 25:
+        if parser_language == "python" and node.type == "for_statement" and len(issues) < MAX_ISSUES:
             _inspect_python_for_mutation(node)
+            _inspect_python_for_index(node)
+            _inspect_python_loop_return(node, is_while=False)
+        if parser_language == "python" and node.type == "while_statement" and len(issues) < MAX_ISSUES:
+            _inspect_python_loop_return(node, is_while=True)
+            _inspect_python_while_condition(node)
         if node.type == "ERROR" or node.is_missing:
             row, column = node.start_point
             end_row, _ = node.end_point
@@ -350,17 +691,20 @@ def analyze_source(
                     "excerpt": source_lines[row][:200] if row < len(source_lines) else "",
                 }
             )
-        if node.type in SYMBOL_NODES[parser_language] and len(symbols) < 100:
+        if node.type in SYMBOL_NODES[parser_language] and len(symbols) < MAX_SYMBOLS:
             row, _ = node.start_point
+            end_row, _ = node.end_point
             symbols.append(
                 {
                     "kind": node.type,
                     "name": _node_name(node),
                     "snippet_line": row + 1,
                     "file_line": _absolute_line(line_offset, row),
+                    "end_snippet_line": end_row + 1,
+                    "end_line": _absolute_line(line_offset, end_row),
                 }
             )
-        if node.type in CONTROL_NODES[parser_language] and len(control_flow) < 50:
+        if node.type in CONTROL_NODES[parser_language] and len(control_flow) < MAX_CONTROL_FLOW:
             row, _ = node.start_point
             control_flow.append(
                 {
@@ -370,7 +714,7 @@ def analyze_source(
                     "excerpt": source_lines[row][:200] if row < len(source_lines) else "",
                 }
             )
-        if node.type in ASSIGNMENT_NODES and len(assignments) < 50:
+        if node.type in ASSIGNMENT_NODES and len(assignments) < MAX_ASSIGNMENTS:
             left = node.child_by_field_name("left")
             if left is None:
                 left = node.child_by_field_name("name")
@@ -388,7 +732,7 @@ def analyze_source(
             )
         stack.extend(reversed(node.children))
 
-    if visited >= 10000:
+    if visited >= MAX_AST_NODES:
         errors.append(
             {
                 "kind": "analysis_limit",
@@ -399,7 +743,7 @@ def analyze_source(
             }
         )
 
-    syntax_valid = not tree.root_node.has_error and visited < 10000
+    syntax_valid = not tree.root_node.has_error and visited < MAX_AST_NODES
     if parser_language == "python":
         py_ast_valid, py_findings = _analyze_python_syntax_details(source, line_offset)
         if not py_ast_valid:
@@ -435,7 +779,7 @@ def analyze_source(
         "supported": True,
         "syntax_valid": syntax_valid,
         "errors": errors[:20],
-        "issues": issues[:20],
+        "issues": issues[:MAX_ISSUES],
         "symbols": symbols,
         "control_flow": control_flow,
         "assignments": assignments,

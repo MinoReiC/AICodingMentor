@@ -151,24 +151,16 @@ def extract_code_window(
     error_line: int | None,
     context_radius: int = 20,
 ) -> tuple[str, int]:
+    """Forward the full code to the AI engine; focus windows are selected there.
+
+    For long files the AI engine (Module 3) builds a file outline and budgeted
+    focus windows around diagnostics/traceback/DAP/cursor anchors, so the
+    backend no longer truncates around a single error line. The parameters
+    error_line/context_radius are kept for call-site compatibility.
+    """
+    del error_line, context_radius
     if not code:
         return "", 1
 
     base_offset = file_context.start_line if (file_context and file_context.start_line) else 1
-    lines = code.splitlines()
-    total = len(lines)
-
-    if (
-        file_context
-        and file_context.scope_mode == "ACTIVE_FILE"
-        and total <= 300
-    ):
-        return code, base_offset
-
-    if error_line is not None and base_offset <= error_line < base_offset + total:
-        rel_idx = error_line - base_offset
-        start_idx = max(0, rel_idx - context_radius)
-        end_idx = min(total, rel_idx + context_radius + 1)
-        return "\n".join(lines[start_idx:end_idx]), base_offset + start_idx
-
     return code, base_offset

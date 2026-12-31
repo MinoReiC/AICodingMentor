@@ -2,3 +2,4 @@
 /.tools/
 /output/
 /.env
+/.rag_data/

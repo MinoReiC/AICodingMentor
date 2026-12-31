@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 import asyncio
+import json
 import unittest
 
 from app.ai import AIRequestTimeout
@@ -14,7 +15,7 @@ from app.diagnosis import (
     _resolve_reference_ids,
     diagnose,
 )
-from app.schemas import DiagnoseRequest
+from app.schemas import DiagnoseRequest, ParsedError
 from app.static_analysis import analyze_source
 
 
@@ -232,6 +233,115 @@ class LoopMutationDiagnosisTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("for score in scores if score >= 0", res_l3.suggested_code)
 
 
+class NewStaticFindingDiagnosisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_off_by_one_finding_is_required_in_answer_and_line_must_exist(self):
+        buggy = (
+            "def sum_pairs(arr):\n"
+            "    total = 0\n"
+            "    for i in range(len(arr)):\n"
+            "        total += arr[i + 1]\n"
+            "    return total\n"
+        )
+        req = DiagnoseRequest(
+            request_id="550e8400-e29b-41d4-a716-446655440111",
+            session_id="550e8400-e29b-41d4-a716-446655440112",
+            hint_level="Level 2",
+            message="Hàm sum_pairs bị sao vậy ạ?",
+            code_snippet=buggy,
+            language="python",
+            line_offset=1,
+            scope_mode="SELECTION",
+        )
+        captured = {}
+
+        async def fake_guidance(*args, output_validator=None, **kwargs):
+            captured["instructions"] = kwargs.get("instructions") or (args[1] if len(args) > 1 else "")
+            vague = HintDraft(
+                steps=[
+                    "Hàm này có vẻ sai ở phần vòng lặp.",
+                    "Bạn nên kiểm tra lại toàn bộ hàm.",
+                    "Hãy chạy thử với vài mảng khác nhau.",
+                ],
+                reference_ids=[],
+            )
+            wrong_line = HintDraft(
+                steps=[
+                    "Hàm sum_pairs truy cập vượt chỉ số tại dòng 999 khi cộng phần tử kế tiếp.",
+                    "Vòng lặp chạy tới cuối mảng nhưng vẫn lấy phần tử sau khiến IndexError.",
+                    "Hãy thử mảng ba phần tử để thấy lượt cuối vượt quá chỉ số cuối.",
+                ],
+                reference_ids=[],
+            )
+            complete = HintDraft(
+                steps=[
+                    "Hàm sum_pairs truy cập vượt chỉ số khi lấy phần tử kế tiếp của mảng.",
+                    "Vòng lặp range(len(arr)) lặp tới phần tử cuối nhưng biểu thức ở dòng 4 lại lấy thêm một vị trí phía sau nên gây IndexError ở lượt cuối.",
+                    "Hãy thử với mảng ba phần tử và theo dõi chỉ số ở lượt lặp cuối cùng.",
+                ],
+                reference_ids=[],
+            )
+            self.assertTrue(any("vượt chỉ số" in v for v in output_validator(vague)))
+            self.assertTrue(any("dòng 999" in v for v in output_validator(wrong_line)))
+            self.assertEqual(output_validator(complete), [])
+            return complete
+
+        with patch("app.diagnosis.request_guidance", side_effect=fake_guidance):
+            resp = await diagnose(req)
+        self.assertEqual(resp.status, "success")
+        self.assertIn("PHÁT HIỆN TĨNH CHẮC CHẮN", captured["instructions"])
+        self.assertIn("sum_pairs", resp.answer)
+
+    async def test_level1_single_finding_guidance_stays_socratic_and_rejects_leaked_answer(self):
+        buggy = (
+            "def sum_pairs(arr):\n"
+            "    total = 0\n"
+            "    for i in range(len(arr)):\n"
+            "        total += arr[i + 1]\n"
+            "    return total\n"
+        )
+        req = DiagnoseRequest(
+            request_id="550e8400-e29b-41d4-a716-446655440121",
+            session_id="550e8400-e29b-41d4-a716-446655440122",
+            hint_level="Level 1",
+            message="Hàm sum_pairs của mình chạy bị lỗi mà mình chưa hiểu vì sao.",
+            code_snippet=buggy,
+            language="python",
+            line_offset=1,
+            scope_mode="SELECTION",
+        )
+        captured = {}
+
+        async def fake_guidance(*args, output_validator=None, **kwargs):
+            captured["instructions"] = kwargs.get("instructions") or (args[1] if len(args) > 1 else "")
+            leaky = HintDraft(
+                steps=[
+                    "Dòng 4: Truy cập arr[i + 1] trong vòng for i in range(len(arr)) gây IndexError.",
+                    "Hãy chẩn đoán dựa trực tiếp trên phát hiện này, nêu đúng tên hàm và số dòng liên quan.",
+                ],
+                reference_ids=[],
+            )
+            leak_violations = output_validator(leaky)
+            self.assertTrue(any("Level 1" in v for v in leak_violations))
+            self.assertTrue(any("chép lại" in v for v in leak_violations))
+            safe = HintDraft(
+                steps=[
+                    "Hãy quan sát kỹ vòng lặp duyệt các phần tử trong hàm và tự đối chiếu giới hạn của nó.",
+                    "Ở lượt lặp cuối cùng, chỉ số truy cập có còn nằm trong phạm vi hợp lệ của mảng không?",
+                ],
+                reference_ids=[],
+            )
+            self.assertEqual(output_validator(safe), [])
+            return safe
+
+        with patch("app.diagnosis.request_guidance", side_effect=fake_guidance):
+            resp = await diagnose(req)
+
+        self.assertEqual(resp.status, "success")
+        self.assertIn("GỢI MỞ KIỂU SOCRATES", captured["instructions"])
+        self.assertNotIn("arr[i + 1]", captured["instructions"])
+        self.assertNotIn("Hãy chẩn đoán dựa trực tiếp", captured["instructions"])
+
+
 class BusinessDocsFocusAndOverviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_business_docs_mode_includes_focused_section_metadata_and_remaining_overview(self):
         fake_rag = MagicMock()
@@ -320,6 +430,7 @@ class BusinessDocsFocusAndOverviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_level3_inherits_prior_explanation_without_rerunning_lower_levels(self):
         captured_instructions = []
+        captured_inputs = []
         call_count = 0
 
         async def fake_l3(*args, output_validator=None, **kwargs):
@@ -327,6 +438,7 @@ class BusinessDocsFocusAndOverviewTests(unittest.IsolatedAsyncioTestCase):
             call_count += 1
             instructions_text = kwargs.get("instructions") or (args[1] if len(args) > 1 else "")
             captured_instructions.append(instructions_text)
+            captured_inputs.append(args[0] if args else "")
             draft = FixDraft(
                 steps=[
                     "Hàm sum_elements lỗi IndexError tại dòng 4.",
@@ -363,6 +475,110 @@ class BusinessDocsFocusAndOverviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_count, 1)
         self.assertTrue(captured_instructions)
         self.assertIn("KẾ THỪA LỊCH SỬ MỨC 1", captured_instructions[0])
+        self.assertIn("previous_mentor_answer", captured_inputs[0])
+        self.assertNotIn("conversation_history", captured_inputs[0])
+
+
+class LongFileWindowedDiagnosisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_active_file_sends_context_pack_and_skips_suggested_code_at_level_3(self):
+        lines = ["# header", "import math", ""]
+        for idx in range(170):
+            lines += [
+                f"def worker_{idx}(value):",
+                "    result = value + 1",
+                "    return result",
+                "",
+            ]
+        code = "\n".join(lines)
+        self.assertGreater(len(lines), 300)
+        def_line = lines.index("def worker_150(value):") + 1
+        error_line = def_line + 1
+        req = DiagnoseRequest(
+            request_id="550e8400-e29b-41d4-a716-446655440301",
+            session_id="550e8400-e29b-41d4-a716-446655440302",
+            hint_level="Level 3",
+            message="Hàm worker_150 bị lỗi gì?",
+            code_snippet=code,
+            language="python",
+            line_offset=1,
+            scope_mode="ACTIVE_FILE",
+            parsed_error=ParsedError(
+                error_category="RUNTIME",
+                error_type="NameError",
+                error_message="name 'missing_value' is not defined",
+                error_line=error_line,
+            ),
+        )
+        captured = {}
+        analyze_calls = 0
+
+        async def fake_analyze(input_data, instructions, **kwargs):
+            nonlocal analyze_calls
+            analyze_calls += 1
+            return (f"Lỗi nằm trong hàm worker_150 tại dòng {error_line}.", "RUNTIME")
+
+        async def fake_guidance(input_data, instructions, *, allow_code=False, output_validator=None, **kwargs):
+            captured["allow_code"] = allow_code
+            captured["guidance_data"] = input_data
+            captured["instructions"] = instructions
+            draft = HintDraft(
+                steps=[
+                    f"Dấu hiệu: lỗi xảy ra trong hàm worker_150 tại dòng {error_line} khi tính giá trị trả về.",
+                    "Nguyên nhân: biểu thức trong hàm worker_150 dùng một tên chưa được khởi tạo trong phạm vi hàm.",
+                    "Hướng sửa: trong hàm worker_150 tại dòng cần sửa, khởi tạo hoặc truyền đúng giá trị cần dùng trước khi tính toán.",
+                    "Kiểm chứng: gọi lại hàm worker_150 với vài giá trị đầu vào và xác nhận kết quả không còn báo lỗi tên chưa định nghĩa.",
+                ],
+                reference_ids=[],
+            )
+            if output_validator:
+                bad_line = HintDraft(
+                    steps=[
+                        f"Dấu hiệu: lỗi xảy ra trong hàm worker_150 tại dòng {error_line + 500} khi tính giá trị trả về.",
+                        "Nguyên nhân: biểu thức trong hàm worker_150 dùng một tên chưa được khởi tạo trong phạm vi hàm.",
+                        "Hướng sửa: trong hàm worker_150 khởi tạo hoặc truyền đúng giá trị cần dùng trước khi tính toán.",
+                        "Kiểm chứng: gọi lại hàm worker_150 với vài giá trị đầu vào và xác nhận kết quả không còn báo lỗi.",
+                    ],
+                    reference_ids=[],
+                )
+                bad_quote = HintDraft(
+                    steps=[
+                        f"Dấu hiệu: hàm worker_150 tại dòng {error_line} gán thành `result = value + 99`.",
+                        "Nguyên nhân: biểu thức trong hàm worker_150 dùng một tên chưa được khởi tạo trong phạm vi hàm.",
+                        "Hướng sửa: trong hàm worker_150 khởi tạo hoặc truyền đúng giá trị cần dùng trước khi tính toán.",
+                        "Kiểm chứng: gọi lại hàm worker_150 với vài giá trị đầu vào và xác nhận kết quả không còn báo lỗi.",
+                    ],
+                    reference_ids=[],
+                )
+                captured["bad_line_violations"] = output_validator(bad_line)
+                captured["bad_quote_violations"] = output_validator(bad_quote)
+                captured["violations"] = output_validator(draft)
+            return draft
+
+        with patch("app.diagnosis.request_analysis_notes", side_effect=fake_analyze), patch(
+            "app.diagnosis.request_guidance", side_effect=fake_guidance
+        ):
+            resp = await diagnose(req)
+
+        self.assertEqual(resp.status, "success")
+        self.assertIsNone(resp.suggested_code)
+        self.assertFalse(captured["allow_code"])
+        self.assertEqual(captured.get("violations"), [])
+        self.assertTrue(any("không nằm trong" in v for v in captured["bad_line_violations"]))
+        self.assertTrue(any("trích đoạn mã" in v for v in captured["bad_quote_violations"]))
+        guidance_payload = json.loads(captured["guidance_data"])
+        request_context = guidance_payload["request_context_untrusted"]
+        self.assertNotIn("code_snippet", request_context)
+        pack = request_context["context_pack"]
+        self.assertTrue(pack["windowed"])
+        self.assertEqual(pack["total_lines"], len(code.splitlines()))
+        self.assertIn("worker_150", {item["name"] for item in pack["outline"]})
+        self.assertTrue(
+            any(w["start_line"] <= error_line <= w["end_line"] for w in pack["focus_windows"])
+        )
+        self.assertIn("CỬA SỔ TRỌNG TÂM", captured["instructions"])
+        self.assertEqual(analyze_calls, 0)
+        self.assertEqual(resp.agent_trace["analyzer_mode"], "deterministic")
+        self.assertIn("worker_150", resp.answer)
 
 
 if __name__ == "__main__":

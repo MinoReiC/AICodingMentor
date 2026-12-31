@@ -29,7 +29,7 @@ const client = new MentorApiClient(
   () => ({
     useMockMode: false,
     backendBaseUrl: baseUrl,
-    requestTimeoutMs: 105_000,
+    requestTimeoutMs: 190_000,
     maxCodeLines: 300,
   }),
   undefined,

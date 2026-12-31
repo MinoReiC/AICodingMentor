@@ -51,6 +51,9 @@ async def request_guard_middleware(request: Request, call_next):
 
     if request.url.path == "/api/v1/debug/analyze" and request.method == "POST":
         content_length = request.headers.get("content-length")
+        payload_limit_message = (
+            f"Dung lượng payload phân tích vượt quá {settings.max_debug_payload_bytes // 1024} KB."
+        )
         if content_length and content_length.isdigit() and int(content_length) > settings.max_debug_payload_bytes:
             db.log_audit(req_id, "payload_guard", 413, "PAYLOAD_TOO_LARGE")
             return JSONResponse(
@@ -68,7 +71,7 @@ async def request_guard_middleware(request: Request, call_next):
                     "validation": None,
                     "error": {
                         "code": "PAYLOAD_TOO_LARGE",
-                        "message": "Dung lượng payload phân tích vượt quá 100 KB.",
+                        "message": payload_limit_message,
                     },
                 },
             )
@@ -90,7 +93,7 @@ async def request_guard_middleware(request: Request, call_next):
                     "validation": None,
                     "error": {
                         "code": "PAYLOAD_TOO_LARGE",
-                        "message": "Dung lượng payload phân tích vượt quá 100 KB.",
+                        "message": payload_limit_message,
                     },
                 },
             )

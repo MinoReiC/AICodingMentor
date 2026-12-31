@@ -166,8 +166,8 @@ def test_uc_e2e_03_error_cases_400_404_413_502_503_504(monkeypatch):
     r_missing_sess = client.get(f"/api/v1/sessions/{uuid4()}", headers={"X-Client-Id": CLIENT_A})
     assert r_missing_sess.status_code == 404
 
-    # 413 PAYLOAD_TOO_LARGE (> 100 KB)
-    oversized = _base_debug_payload(code="x = 1\n" * 25000)
+    # 413 PAYLOAD_TOO_LARGE (> 512 KB)
+    oversized = _base_debug_payload(code="x = 1\n" * 100000)
     r_413 = client.post("/api/v1/debug/analyze", json=oversized, headers={"X-Client-Id": CLIENT_A})
     assert r_413.status_code == 413
     assert r_413.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"

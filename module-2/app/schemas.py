@@ -31,6 +31,7 @@ class FileContext(BaseModel):
     start_line: int | None = Field(default=None, ge=1)
     end_line: int | None = Field(default=None, ge=1)
     document_version: int | str | None = None
+    cursor_line: int | None = Field(default=None, ge=1)
 
     @field_validator("document_version")
     @classmethod
@@ -64,7 +65,7 @@ class DebugAnalyzeRequest(BaseModel):
     request_id: UUID
     session_id: UUID | None = None
     message: str = Field(default="", max_length=4000)
-    code: str = Field(default="", max_length=50000)
+    code: str = Field(default="", max_length=400000)
     language: str | None = "plaintext"
     selected_level: SelectedLevel = "DETAILED_EXPLANATION"
     diagnostics: list[DiagnosticItem] = Field(default_factory=list)
@@ -220,6 +221,7 @@ class Contract2DiagnoseRequest(BaseModel):
     raw_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     terminal_log: str | None = None
     conversation_history: list[HistoryMessage] = Field(default_factory=list)
+    cursor_line: int | None = Field(default=None, ge=1)
     debug_runtime_state: dict[str, Any] | None = None
     user_hypothesis: str | None = None
     recurring_mistakes: list[str] = Field(default_factory=list)

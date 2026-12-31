@@ -5,7 +5,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app.api import app
-from app.guardrails import validate_guidance
+from app.guardrails import validate_guidance, validate_step_texts
 from app.schemas import DiagnoseResponse, ValidationReport
 from app.security import is_valid_internal_token
 
@@ -130,6 +130,46 @@ class SecurityAndContractTests(unittest.TestCase):
         self.assertTrue(level1_expression)
         self.assertTrue(code_block)
 
+    def test_line_citations_and_level3_quotes_must_come_from_visible_source(self):
+        source = "def f(arr):\n    return arr[0]\n"
+        valid = validate_guidance(
+            level="Level 2",
+            answer="Trong hàm f, dòng 2 truy cập phần tử đầu tiên.",
+            suggested_code=None,
+            source_code=source,
+            visible_line_ranges=[(1, 2)],
+        )
+        out_of_scope = validate_guidance(
+            level="Level 2",
+            answer="Lỗi nằm ở dòng 999 của hàm f.",
+            suggested_code=None,
+            source_code=source,
+            visible_line_ranges=[(1, 2)],
+        )
+        self.assertEqual(valid, [])
+        self.assertTrue(any("dòng 999" in v for v in out_of_scope))
+
+        l3_quoted = validate_guidance(
+            level="Level 3",
+            answer="Dòng 2 trả về `arr[0]` nên cần kiểm tra chỉ số.",
+            suggested_code="def f(arr):\n    return arr[0]\n",
+            source_code=source,
+            require_solution=True,
+            visible_line_ranges=[(1, 2)],
+            strict_inline_code_for_level3=True,
+        )
+        l3_unseen = validate_guidance(
+            level="Level 3",
+            answer="Dòng 2 đổi thành `total += arr[i + 1]` để cộng dồn.",
+            suggested_code="def f(arr):\n    return arr[0]\n",
+            source_code=source,
+            require_solution=True,
+            visible_line_ranges=[(1, 2)],
+            strict_inline_code_for_level3=True,
+        )
+        self.assertEqual(l3_quoted, [])
+        self.assertTrue(any("trích đoạn mã" in v for v in l3_unseen))
+
     def test_internal_diagnosis_rejects_missing_bearer_token(self):
         request = {
             "request_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -180,6 +220,64 @@ class SecurityAndContractTests(unittest.TestCase):
         self.assertTrue(hallucinated)
         self.assertTrue(hallucinated_syntax)
         self.assertEqual(valid_mutable, [])
+
+    def test_level1_blocks_bare_code_expressions_and_exception_names_without_backticks(self):
+        source = (
+            "def sum_pairs(arr):\n"
+            "    total = 0\n"
+            "    for i in range(len(arr)):\n"
+            "        total += arr[i + 1]\n"
+            "    return total\n"
+        )
+        leaked = validate_guidance(
+            level="Level 1",
+            answer="Dòng 4: Truy cập arr[i + 1] trong vòng for i in range(len(arr)) gây IndexError.",
+            suggested_code=None,
+            source_code=source,
+            language="python",
+        )
+        safe_question = validate_guidance(
+            level="Level 1",
+            answer="Hãy quan sát kỹ vòng lặp và tự hỏi ở lượt cuối chỉ số còn hợp lệ không?",
+            suggested_code=None,
+            source_code=source,
+            language="python",
+        )
+
+        self.assertTrue(any("Level 1" in v for v in leaked))
+        self.assertEqual(safe_question, [])
+
+    def test_step_texts_reject_short_garbage_meta_leak_english_and_prompt_parroting(self):
+        garbage = validate_step_texts(["reference_ids"], level="Level 2")
+        short_step = validate_step_texts(["Hãy kiểm tra lại."], level="Level 2")
+        meta_leak = validate_step_texts(
+            ["Xác minh rằng suggested_code không còn truy cập vượt chỉ số trong vòng lặp."],
+            level="Level 3",
+        )
+        english_step = validate_step_texts(
+            ["Rerun the code and check if the errors are resolved in the terminal."],
+            level="Level 3",
+        )
+        english_after_label = validate_step_texts(
+            ["Kiểm chứng: Rerun the code snippet to ensure the errors are resolved."],
+            level="Level 3",
+        )
+        parroted = validate_step_texts(
+            ["Hãy chẩn đoán dựa trực tiếp trên phát hiện này, nêu đúng tên hàm và số dòng liên quan."],
+            level="Level 2",
+        )
+        valid_step = validate_step_texts(
+            ["Hàm sum_pairs tại dòng 4 truy cập vượt quá phần tử cuối của mảng gây IndexError."],
+            level="Level 2",
+        )
+
+        self.assertTrue(garbage)
+        self.assertTrue(any("quá ngắn" in v for v in short_step))
+        self.assertTrue(any("nội bộ" in v for v in meta_leak))
+        self.assertTrue(any("tiếng Việt" in v for v in english_step))
+        self.assertTrue(any("tiếng Việt" in v for v in english_after_label))
+        self.assertTrue(any("chép lại" in v for v in parroted))
+        self.assertEqual(valid_step, [])
 
 
 if __name__ == "__main__":

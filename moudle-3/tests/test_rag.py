@@ -1,11 +1,15 @@
 import io
+import sys
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import fitz
 from docx import Document
 
 from app.rag import (
     RagService,
+    _HashedLexicalEmbedder,
     _chunk_page_with_sections,
     build_scope_filter,
     chunk_text,
@@ -171,6 +175,26 @@ class RagUtilityTests(unittest.TestCase):
         )
         user_chunks = [r for r in results if r["metadata"].get("scope") == "USER"]
         self.assertGreaterEqual(len(user_chunks), 2)
+
+    def test_hashed_lexical_embedder_falls_back_when_sentence_transformers_is_missing(self):
+        service = RagService()
+        with patch.dict(sys.modules, {"sentence_transformers": None}):
+            embedder = service._load_embedder("sentence-transformers/all-MiniLM-L6-v2", Path("."))
+
+        self.assertIsInstance(embedder, _HashedLexicalEmbedder)
+        vectors = embedder.encode(
+            [
+                "Python IndexError: list index out of range",
+                "Java NullPointerException when dereferencing null",
+            ]
+        ).tolist()
+        self.assertEqual(len(vectors), 2)
+        self.assertEqual(len(vectors[0]), _HashedLexicalEmbedder.dimension)
+        self.assertAlmostEqual(sum(value * value for value in vectors[0]), 1.0, places=5)
+        query = embedder.encode(["Python IndexError list index out of range"]).tolist()[0]
+        python_similarity = sum(a * b for a, b in zip(query, vectors[0]))
+        java_similarity = sum(a * b for a, b in zip(query, vectors[1]))
+        self.assertGreater(python_similarity, java_similarity)
 
     def test_chunk_page_with_sections_and_overview_preserves_reading_order(self):
         chunks = _chunk_page_with_sections(

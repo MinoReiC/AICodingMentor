@@ -469,7 +469,7 @@ test('MentorApiClient attaches X-Client-Id, handles 3-tier health, sessions, and
   }
 });
 
-test('MentorApiClient blocks code > maxCodeLines and payloads > 100 KB (102,400 bytes)', async () => {
+test('MentorApiClient enforces per-scope line limits and 512 KB payload guard', async () => {
   const client = new MentorApiClient(() => ({
     useMockMode: false,
     backendBaseUrl: 'http://127.0.0.1:9999',
@@ -482,10 +482,41 @@ test('MentorApiClient blocks code > maxCodeLines and payloads > 100 KB (102,400 
     (err) => err instanceof ApiClientError && err.code === 'PAYLOAD_TOO_LARGE'
   );
 
-  const oversizedCode = 'x'.repeat(103_000);
+  const defaultClient = new MentorApiClient(() => ({
+    useMockMode: false,
+    backendBaseUrl: 'http://127.0.0.1:9999',
+  }));
+  assert.equal(defaultClient.getMaxCodeLines(), 2000);
+
+  // SELECTION scope keeps the 300-line cap even with the larger ACTIVE_FILE limit.
+  const selectionTooLong = Array(301).fill('x = 1').join('\n');
   await assert.rejects(
-    () => client.analyzeDebug(createSampleRequest({ code: oversizedCode })),
-    (err) => err instanceof ApiClientError && err.code === 'PAYLOAD_TOO_LARGE'
+    () =>
+      defaultClient.analyzeDebug(
+        createSampleRequest({
+          code: selectionTooLong,
+          file_context: {
+            relative_path: 'main.py',
+            scope_mode: 'SELECTION',
+            start_line: 1,
+            end_line: 301,
+            document_version: 1,
+          },
+        })
+      ),
+    (err) =>
+      err instanceof ApiClientError &&
+      err.code === 'PAYLOAD_TOO_LARGE' &&
+      err.message.includes('SELECTION')
+  );
+
+  const oversizedCode = 'x'.repeat(513 * 1024);
+  await assert.rejects(
+    () => defaultClient.analyzeDebug(createSampleRequest({ code: oversizedCode })),
+    (err) =>
+      err instanceof ApiClientError &&
+      err.code === 'PAYLOAD_TOO_LARGE' &&
+      err.message.includes('512 KB')
   );
 });
 

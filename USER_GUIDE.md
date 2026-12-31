@@ -67,7 +67,7 @@ Kiểm tra trường `"status"` là `"healthy"` (`postgres: "up"`, `ai_engine: "
 - **Mô tả**: Extension tự động theo dõi editor đang mở và cập nhật thanh ngữ cảnh phía trên khung chat gồm: tên file tương đối, phạm vi (`SELECTION` hoặc `ACTIVE_FILE`), khoảng dòng, `document_version`, số lượng lỗi `Error` từ IDE Diagnostics.
 - **Hai chế độ thu thập**:
   1. **`SELECTION` (Khuyên dùng)**: Bôi đen đúng hàm/đoạn code nghi ngờ lỗi trong editor. Extension chỉ gửi đoạn đã chọn và cho phép **Áp dụng sửa trực tiếp** ở Level 3.
-  2. **`ACTIVE_FILE`**: Không bôi đen gì. Extension tự lấy toàn bộ nội dung file đang mở (nếu file vượt `aiCodingMentor.maxCodeLines = 300` dòng hoặc gói tin vượt **100 KB / 102,400 bytes**, Extension sẽ cảnh báo và yêu cầu bôi đen thu gọn).
+  2. **`ACTIVE_FILE`**: Không bôi đen gì. Extension tự lấy toàn bộ nội dung file đang mở (nếu file vượt `aiCodingMentor.maxCodeLines = 2000` dòng hoặc gói tin vượt **512 KB / 524,288 bytes**, Extension sẽ cảnh báo và yêu cầu bôi đen thu gọn). File dài hơn 300 dòng vẫn gửi được: AI engine dựng lược đồ file (danh sách hàm/class kèm số dòng) và chỉ gửi các cửa sổ code trọng tâm quanh lỗi/breakpoint/vị trí con trỏ để phân tích.
 - **Chuột phải mở nhanh**: Trong editor, bôi đen đoạn code → chuột phải → chọn **`Ask AI Coding Mentor`** để mở Sidebar và tự focus vào ô nhập.
 - **Xử lý file ngoài workspace**: Nếu mở file lẻ ngoài thư mục dự án, Extension tự chuẩn hóa `relative_path` về tên file để Backend không từ chối đường dẫn tuyệt đối.
 
@@ -173,15 +173,15 @@ Tìm từ khóa **`AI Coding Mentor`** trong Settings:
 | --- | --- | --- |
 | `aiCodingMentor.useMockMode` | `false` | `false`: kết nối Backend thật; `true`: chạy Mock Mode offline không cần server |
 | `aiCodingMentor.backendBaseUrl` | `http://localhost:8000` | Địa chỉ Backend Orchestrator (Module 2) |
-| `aiCodingMentor.requestTimeoutMs` | `30000` | Thời gian chờ tối đa (ms) cho mỗi yêu cầu phân tích |
-| `aiCodingMentor.maxCodeLines` | `300` | Số dòng tối đa cho phép gửi trong 1 lần phân tích trước khi nhắc bôi đen `SELECTION` |
+| `aiCodingMentor.requestTimeoutMs` | `190000` | Thời gian chờ tối đa (ms) cho mỗi yêu cầu phân tích |
+| `aiCodingMentor.maxCodeLines` | `2000` | Số dòng tối đa cho phép gửi `ACTIVE_FILE` (vùng chọn `SELECTION` luôn bị giới hạn tối đa 300 dòng) |
 | `aiCodingMentor.autoCollectDiagnostics` | `true` | Tự động đính kèm lỗi IDE Diagnostics của file đang mở |
 
 ---
 
 ## 5. Bộ kiểm thử tự động & file test mẫu
 
-- **Thư mục file test tương tác trong Extension**: [extension-test-samples/](extension-test-samples/README.md) (đủ Python, Java, C++, JavaScript/JSX, Ruby unsupported, file >300 dòng, traceback + mẫu lọc bí mật).
+- **Thư mục file test tương tác trong Extension**: [extension-test-samples/](extension-test-samples/README.md) (đủ Python, Java, C++, JavaScript/JSX, Ruby unsupported, file mẫu >300 dòng cho giới hạn `SELECTION`, traceback + mẫu lọc bí mật).
 - **Lệnh kiểm thử tự động toàn hệ thống**:
   - Module 1: `cd module-1 && npm run typecheck && npm test && npm run test:live`
   - Module 2: `cd module-2 && .\.venv\Scripts\python.exe -m pytest -q`

@@ -13,7 +13,7 @@ Tài liệu này dành cho **người mới clone mã nguồn từ GitHub về m
 | Thành phần | Thư mục / Container | Cổng mặc định | Vai trò chính |
 | --- | --- | --- | --- |
 | **Module 1** | `module-1/` (VS Code Extension Host) | — | Giao diện Chat, Context Bar, Shell Integration bắt lỗi Terminal, Upload Tài liệu cá nhân RAG, Direct Apply / Diff View |
-| **Module 2** | `module-2/` (`mentor_backend`) | `8000` | API Gateway, kiểm tra payload (`<= 300 dòng`, `<= 100 KB`), che secret `[REDACTED]`, Precheck chế độ Tài liệu cá nhân (`USER_DOCS_REQUIRED`), điều phối & lưu lịch sử |
+| **Module 2** | `module-2/` (`mentor_backend`) | `8000` | API Gateway, kiểm tra payload (`SELECTION` <= 300 dòng, `ACTIVE_FILE` <= 2000 dòng, payload <= 512 KB), che secret `[REDACTED]`, Precheck chế độ Tài liệu cá nhân (`USER_DOCS_REQUIRED`), điều phối & lưu lịch sử |
 | **Module 3** | `moudle-3/` (`mentor_ai_engine`) | `8001` | Phân tích AST (Tree-sitter), Vector RAG (ChromaDB + MiniLM), Guardrails 3 cấp độ sư phạm, gọi Ollama / Cloud LLM |
 | **PostgreSQL** | `postgres:16-alpine` (`mentor_postgres`) | `5434` (host) → `5432` (container) | Lưu `debug_sessions`, `debug_messages`, `knowledge_sources`, `user_documents` (`module-2/db/init.sql`) |
 | **LLM Provider** | Ollama (`11434` mặc định / `11435` riêng) **hoặc** Cloud API (HTTPS) | `11434` (Docker default) | Sinh câu trả lời chuẩn JSON theo Level 1 / 2 / 3 |
@@ -340,7 +340,7 @@ Mở `D:\HKDN_MAIN\extension-test-samples` trong Extension Development Host (`F5
 - Terminal Shell Integration tự bắt lệnh lỗi (`exit code != 0`) và lọc mã ANSI.
 - Phân tích lỗi AST (`syntax_valid = false`) & lỗi logic thuần (`LOGIC_OR_MANUAL`).
 - Upload & quản lý Tài liệu cá nhân RAG (`.md`, `.txt`, `.pdf`, `.docx`), kiểm tra chặn trước `400 USER_DOCS_REQUIRED`, chế độ `Theo Tài liệu` vs `Code thường`.
-- Chặn payload vượt `300 dòng` và vượt `100 KB` (`413 PAYLOAD_TOO_LARGE`).
+- Chặn payload vượt `2000 dòng` với `ACTIVE_FILE`, vượt `300 dòng` với `SELECTION` và vượt `512 KB` (`413 PAYLOAD_TOO_LARGE`); file dài hơn 300 dòng được AI engine nén thành lược đồ file + các cửa sổ trọng tâm thay vì gửi toàn bộ code.
 - Đa ngôn ngữ MVP (Python, Java, C++, JavaScript/JSX alias) & từ chối Ruby (`400 UNSUPPORTED_LANGUAGE`).
 - Prompt Injection guardrail, Hủy request (`AbortController`), Lịch sử PostgreSQL & `X-Client-Id`.
 

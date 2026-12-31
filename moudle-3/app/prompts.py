@@ -29,6 +29,7 @@ def build_analyzer_system_instructions(
     analysis_mode: str,
     has_runtime_state: bool,
     has_user_hypothesis: bool,
+    has_file_context_pack: bool = False,
 ) -> str:
     """Instructions for LangGraph analyzer_node (internal diagnosis only, never shown directly)."""
     lines = [
@@ -41,6 +42,12 @@ def build_analyzer_system_instructions(
         "4. Tách biệt 'Bằng chứng quan sát được' và 'Suy luận nguyên nhân gốc'. Nếu file có nhiều lỗi (cả syntax lẫn logic), phải liệt kê ĐỦ tất cả.",
         f"Ngôn ngữ mục tiêu: {language or 'plaintext'}. Chế độ: {analysis_mode}.",
     ]
+    if has_file_context_pack:
+        lines.append(
+            "CHẾ ĐỘ FILE DÀI: request_context_untrusted.context_pack thay cho code_snippet nguyên văn, gồm outline (hàm/class kèm start_line–end_line) "
+            "và focus_windows (các đoạn mã kèm số dòng thật). Dùng outline + static_analysis để nắm toàn bộ file, đọc kỹ focus_windows để tìm nguyên nhân gốc rễ; "
+            "không khẳng định chi tiết không có bằng chứng trong cửa sổ/outline/static_analysis."
+        )
     if has_runtime_state:
         lines.append(
             "CHÚ Ý BREAKPOINT/DAP: Payload có kèm debug_runtime_state (call stack & giá trị biến cục bộ tại điểm dừng F5). "
@@ -73,25 +80,29 @@ def build_mentor_graph_addendum(
     recurring_mistakes: list[str],
     user_hypothesis: str | None,
     has_runtime_state: bool,
-    validation_feedback: list[str],
 ) -> list[str]:
     """Build per-node prompt enrichments for Mentor Agent inside LangGraph."""
     addendum: list[str] = []
 
     if internal_root_cause.strip():
-        sanitized_notes = internal_root_cause.strip()
-        if level in {"Level 1", "Level 2"}:
-            sanitized_notes = sanitized_notes.replace("`", "")
-        fenced_notes = fence_untrusted_text("ANALYZER_EVIDENCE_NOTES", sanitized_notes)
-        level_note_rule = (
-            "CHỈ DÙNG DANH TỪ & VĂN XUÔI TIẾNG VIỆT (TUYỆT ĐỐI KHÔNG chép lại tên hàm kèm ngoặc (), chỉ số [], toán tử +-*/, hay dấu backtick từ ghi chú dưới đây):"
-            if level == "Level 1"
-            else "KHÔNG chép nguyên văn nhãn nội bộ hay dùng dấu backtick (`) hoặc biểu thức có toán tử/cặp ngoặc; hãy diễn đạt thành văn xuôi tiếng Việt:"
-        )
-        addendum.append(
-            f"GHI CHÚ NỘI BỘ TỪ ANALYZER NODE ({level_note_rule}):\n"
-            f"[Phân loại dự kiến: {error_category}]\n{fenced_notes}"
-        )
+        if level == "Level 1":
+            addendum.append(
+                "GHI CHÚ NỘI BỘ TỪ ANALYZER NODE (Level 1 — chi tiết kỹ thuật đã được ẩn để giữ mức gợi mở): "
+                "đã xác định được vùng mã có vấn đề nhưng TUYỆT ĐỐI KHÔNG nêu tên hàm/biến cụ thể, biểu thức code, "
+                "toán tử, chỉ số hay tên ngoại lệ; chỉ gợi mở vùng cần quan sát và đặt câu hỏi để người học tự tìm ra lỗi."
+            )
+        else:
+            sanitized_notes = internal_root_cause.strip()
+            if level == "Level 2":
+                sanitized_notes = sanitized_notes.replace("`", "")
+            fenced_notes = fence_untrusted_text("ANALYZER_EVIDENCE_NOTES", sanitized_notes)
+            level_note_rule = (
+                "KHÔNG chép nguyên văn nhãn nội bộ hay dùng dấu backtick (`) hoặc biểu thức có toán tử/cặp ngoặc; diễn đạt lại bằng văn xuôi tiếng Việt:"
+            )
+            addendum.append(
+                f"GHI CHÚ NỘI BỘ TỪ ANALYZER NODE ({level_note_rule}):\n"
+                f"[Phân loại dự kiến: {error_category}]\n{fenced_notes}"
+            )
 
     if has_runtime_state:
         addendum.append(
@@ -128,15 +139,8 @@ def build_mentor_graph_addendum(
         )
     elif level == "Level 2":
         addendum.append(
-            f"GIẢI THÍCH LỖI SÂU TẦNG 2 (Learn-Review — {analysis_mode}): Chỉ rõ vị trí hàm/dòng, gọi đúng loại lỗi ({error_category}), "
-            "giải thích chuỗi nguyên nhân-hệ quả bằng lời thường (không backtick) và đưa kịch bản test cụ thể để tự chứng minh."
-        )
-
-    if validation_feedback:
-        feedback_lines = "\n".join(f"- {reason}" for reason in validation_feedback)
-        addendum.append(
-            "LẦN SỬA LẠI SAU VALIDATOR NODE (BẮT BUỘC KHẮC PHỤC HẾT TẤT CẢ VI PHẠM DƯỚI ĐÂY):\n"
-            f"{feedback_lines}"
+            f"GIẢI THÍCH LỖI SÂU TẦNG 2 ({analysis_mode}): nêu vị trí hàm/dòng, đúng loại lỗi ({error_category}), "
+            "giải thích nguyên nhân-hệ quả bằng lời thường (không backtick) và kịch bản test cụ thể để tự chứng minh."
         )
 
     return addendum

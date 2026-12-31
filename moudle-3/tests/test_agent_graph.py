@@ -25,8 +25,8 @@ class LangGraphAgentPipelineTests(unittest.IsolatedAsyncioTestCase):
             if mentor_calls == 1:
                 assert "Bien scores bi xoa khi dang duyet" in instructions
                 return HintDraft(steps=["Co loi `scores.remove` trong vong lap."], reference_ids=[])
-            assert "LẦN SỬA LẠI SAU VALIDATOR NODE" in instructions
-            assert "backtick" in instructions
+            assert kwargs.get("correction_message")
+            assert "backtick" in kwargs["correction_message"]
             return HintDraft(steps=["Vừa duyệt vừa xóa làm dịch chỉ số phần tử kế tiếp."], reference_ids=[])
 
         def fake_validate(draft):

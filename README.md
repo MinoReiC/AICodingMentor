@@ -4,7 +4,7 @@ Hệ thống hoàn chỉnh gồm 3 module kết nối end-to-end:
 - **Module 1 ([`module-1/`](module-1/README.md))**: VS Code Extension Client (Sidebar chat 3 cấp độ nối tiếp, Shell Integration tự bắt lỗi Terminal, Upload tài liệu cá nhân RAG, Context Bar/diagnostics, sanitize terminal log, Diff/Apply an toàn theo `document_version`, quản lý lịch sử session).
 - **Module 2 ([`module-2/`](module-2/INTEGRATION.md))**: Backend Orchestrator & Knowledge Gateway (FastAPI, PostgreSQL + SQLite fallback, phân quyền theo `X-Client-Id`, Precheck chế độ Tài liệu cá nhân, ingest `.md/.txt/.pdf/.docx`, guardrails & ánh xạ lỗi SRS).
 - **Module 3 ([`moudle-3/`](moudle-3/README.md))**: AI & RAG Engine (FastAPI nội bộ, AST Tree-sitter cho Python/Java/C++/JavaScript, ChromaDB + `all-MiniLM-L6-v2` + hybrid rerank, hỗ trợ Ollama local & Cloud/OpenAI-compatible LLM).
-- **Bộ file test tổng hợp ([`extension-test-samples/`](extension-test-samples/README.md))**: Mẫu code lỗi, Business Docs (`.md`, `.txt`, `.pdf`, `.docx`), Terminal logs, Prompt Injection, giới hạn `>300 dòng` / `>100 KB` và kịch bản kiểm thử toàn bộ tính năng.
+- **Bộ file test tổng hợp ([`extension-test-samples/`](extension-test-samples/README.md))**: Mẫu code lỗi, Business Docs (`.md`, `.txt`, `.pdf`, `.docx`), Terminal logs, Prompt Injection, kiểm thử giới hạn dòng theo vùng chọn (`SELECTION` <= 300 dòng, `ACTIVE_FILE` <= 2000 dòng) / payload (`> 512 KB`) và kịch bản kiểm thử toàn bộ tính năng.
 
 ## Tài liệu hướng dẫn
 

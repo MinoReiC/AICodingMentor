@@ -35,7 +35,7 @@ const { sanitizeTerminalLog } = loadTs('src/services/sanitizer.ts');
 const baseUrl = process.env.MENTOR_BACKEND_URL || 'http://127.0.0.1:8000';
 const clientId = randomUUID();
 const client = new MentorApiClient(
-  () => ({ useMockMode: false, backendBaseUrl: baseUrl, requestTimeoutMs: 105_000, maxCodeLines: 300 }),
+  () => ({ useMockMode: false, backendBaseUrl: baseUrl, requestTimeoutMs: 190_000, maxCodeLines: 2000 }),
   undefined,
   () => clientId
 );
@@ -50,24 +50,24 @@ async function run() {
     assert.equal(health.status, 'healthy', `Expected healthy, got ${JSON.stringify(health)}`);
     console.log('[PASS] 1. Health check:', health.status, health.components);
 
-    // 2. Client-side 100 KB Payload Guard check using 08_payload_over_100kb.py
-    const largeCode = readFileSync(path.join(__dirname, 'python/08_payload_over_100kb.py'), 'utf8');
+    // 2. Client-side 512 KB Payload Guard check (1 very long line keeps line count under the limit)
+    const largeCode = `payload = "${'a'.repeat(513 * 1024)}"`;
     await assert.rejects(
       () =>
         client.analyzeDebug({
           request_id: randomUUID(),
           session_id: null,
-          message: 'Kiểm tra file > 100KB',
+          message: 'Kiểm tra payload > 512KB',
           code: largeCode,
           language: 'python',
           selected_level: 'BASIC_HINT',
           diagnostics: [],
           terminal_log: null,
-          file_context: { relative_path: '08_payload_over_100kb.py', scope_mode: 'ACTIVE_FILE', start_line: 1, end_line: 121, document_version: 1 },
+          file_context: { relative_path: 'payload_over_512kb.py', scope_mode: 'ACTIVE_FILE', start_line: 1, end_line: 1, document_version: 1 },
         }),
       (err) => err.code === 'PAYLOAD_TOO_LARGE' && err.statusCode === 413
     );
-    console.log('[PASS] 2. Client 100 KB payload guard blocks 08_payload_over_100kb.py');
+    console.log('[PASS] 2. Client 512 KB payload guard blocks oversized payload');
 
     // 3. Unsupported Language check using unsupported_sample.rb
     const rubyCode = readFileSync(path.join(__dirname, 'unsupported/unsupported_sample.rb'), 'utf8');

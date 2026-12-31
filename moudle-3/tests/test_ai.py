@@ -11,6 +11,7 @@ from app.ai import (
     MAX_TIMEOUT_SECONDS,
     _is_loopback_url,
     check_llm_health,
+    configured_llm,
     configured_timeout,
     request_guidance,
 )
@@ -80,6 +81,17 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["json"]["model"], "qwen2.5-coder:3b")
         self.assertFalse(kwargs["json"]["stream"])
         self.assertEqual(kwargs["json"]["format"]["properties"]["steps"]["minItems"], 1)
+        self.assertEqual(kwargs["json"]["options"]["num_ctx"], 8192)
+
+    def test_num_ctx_defaults_to_8192_and_validates_override(self):
+        with patch.dict(os.environ, {"OLLAMA_NUM_CTX": ""}, clear=False):
+            self.assertEqual(configured_llm().num_ctx, 8192)
+        with patch.dict(os.environ, {"OLLAMA_NUM_CTX": "16384"}, clear=False):
+            self.assertEqual(configured_llm().num_ctx, 16384)
+        with patch.dict(os.environ, {"OLLAMA_NUM_CTX": "512"}, clear=False):
+            with self.assertRaises(AIServiceError) as ctx:
+                configured_llm()
+            self.assertEqual(ctx.exception.error_code, "AI_CONFIGURATION_INVALID")
 
     async def test_accepts_fix_schema_only_when_code_is_allowed(self):
         client = AsyncMock()
@@ -142,8 +154,75 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.steps, ["Kiểm tra"])
         self.assertEqual(client.post.await_count, 2)
-        retry_sys = client.post.await_args_list[1].kwargs["json"]["messages"][0]["content"]
-        self.assertIn("YÊU CẦU SỬA CẤU TRÚC JSON", retry_sys)
+        retry_messages = client.post.await_args_list[1].kwargs["json"]["messages"]
+        self.assertEqual(retry_messages[0]["content"], "instructions")
+        self.assertIn("YÊU CẦU SỬA CẤU TRÚC JSON", retry_messages[-1]["content"])
+
+    async def test_ollama_truncated_output_with_done_reason_length_is_retried(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.side_effect = [
+            FakeResponse(
+                "",
+                json_data={
+                    "message": {"content": json.dumps({"steps": ["Kiểm tra"]})},
+                    "done_reason": "length",
+                },
+            ),
+            FakeResponse(json.dumps({"steps": ["Kiểm tra lại điều kiện dừng."]})),
+        ]
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                '{"message":"test"}',
+                "instructions",
+                step_count=1,
+                allow_code=False,
+            )
+
+        self.assertEqual(result.steps, ["Kiểm tra lại điều kiện dừng."])
+        self.assertEqual(client.post.await_count, 2)
+        retry_messages = client.post.await_args_list[1].kwargs["json"]["messages"]
+        self.assertEqual(retry_messages[0]["content"], "instructions")
+        self.assertIn("YÊU CẦU SỬA CẤU TRÚC JSON", retry_messages[-1]["content"])
+
+    async def test_deferred_mode_still_retries_truncated_json(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.side_effect = [
+            FakeResponse(
+                "",
+                json_data={
+                    "message": {"content": json.dumps({"steps": ["Kiểm tra"]})},
+                    "done_reason": "length",
+                },
+            ),
+            FakeResponse(json.dumps({"steps": ["Kiểm tra lại điều kiện dừng."]})),
+        ]
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                '{"message":"test"}',
+                "instructions",
+                step_count=1,
+                allow_code=False,
+                max_attempts=1,
+                defer_validation_retry=True,
+            )
+
+        self.assertEqual(result.steps, ["Kiểm tra lại điều kiện dừng."])
+        self.assertEqual(client.post.await_count, 2)
+        retry_messages = client.post.await_args_list[1].kwargs["json"]["messages"]
+        self.assertEqual(retry_messages[0]["content"], "instructions")
+        self.assertIn("YÊU CẦU SỬA CẤU TRÚC JSON", retry_messages[-1]["content"])
 
     async def test_repeated_malformed_model_output_returns_ai_invalid_response_not_unavailable(self):
         client = AsyncMock()
@@ -219,6 +298,144 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.error_code, "GUARDRAIL_VIOLATION")
         self.assertEqual(client.post.await_count, 3)
+
+    async def test_deferred_language_only_violation_is_repaired_with_a_small_rewrite_call(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.side_effect = [
+            FakeResponse(json.dumps({"steps": ["Rerun the code snippet to ensure the errors are resolved."]})),
+            FakeResponse(json.dumps({"step": "Chạy lại đoạn mã để kiểm tra lỗi đã được khắc phục chưa."})),
+        ]
+        violation = "Bước 1 không phải tiếng Việt có dấu; toàn bộ steps phải viết bằng tiếng Việt."
+
+        def validator(draft):
+            return [violation] if "Rerun" in draft.steps[0] else []
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                '{"message":"test"}',
+                "instructions",
+                step_count=1,
+                allow_code=False,
+                output_validator=validator,
+                max_attempts=1,
+                defer_validation_retry=True,
+            )
+
+        self.assertEqual(result.steps, ["Chạy lại đoạn mã để kiểm tra lỗi đã được khắc phục chưa."])
+        self.assertEqual(client.post.await_count, 2)
+        repair_payload = client.post.await_args_list[1].kwargs["json"]
+        self.assertEqual(repair_payload["format"]["properties"]["step"]["type"], "string")
+        self.assertIn("tiếng Việt", repair_payload["messages"][0]["content"])
+        self.assertIn("tiếng Việt", repair_payload["messages"][1]["content"])
+
+    async def test_deferred_meta_leak_in_step_is_repaired_without_full_retry(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.side_effect = [
+            FakeResponse(
+                json.dumps(
+                    {
+                        "steps": ["Kiểm tra chỉ số vượt mảng.", "suggested_code"],
+                        "suggested_code": "def sum_pairs(arr):\n    return sum(arr)\n",
+                    }
+                )
+            ),
+            FakeResponse(json.dumps({"step": "Đối chiếu cận trên vòng lặp với phần tử cuối của mảng."})),
+        ]
+        short_violation = (
+            "Bước 2 trong steps quá ngắn hoặc rỗng (tối thiểu 20 ký tự); "
+            "mỗi bước phải chứa 1–2 câu trả lời đầy đủ."
+        )
+        meta_violation = (
+            "Bước 2 chứa tên khóa/thành phần nội bộ của hệ thống; "
+            "không được nhắc tới suggested_code, reference_ids, static_analysis, JSON hay tên khóa nội bộ trong steps."
+        )
+
+        def validator(draft):
+            return [short_violation, meta_violation] if "suggested_code" in draft.steps[1] else []
+
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                '{"message":"test"}',
+                "instructions",
+                step_count=2,
+                allow_code=True,
+                output_validator=validator,
+                max_attempts=1,
+                defer_validation_retry=True,
+            )
+
+        self.assertEqual(result.steps[1], "Đối chiếu cận trên vòng lặp với phần tử cuối của mảng.")
+        self.assertEqual(result.steps[0], "Kiểm tra chỉ số vượt mảng.")
+        self.assertEqual(result.suggested_code, "def sum_pairs(arr):\n    return sum(arr)\n")
+        self.assertEqual(client.post.await_count, 2)
+        repair_user = client.post.await_args_list[1].kwargs["json"]["messages"][1]["content"]
+        self.assertIn("quá ngắn", repair_user)
+        self.assertNotIn("suggested_code", repair_user)
+
+    async def test_deferred_heading_fix_step_is_rebuilt_deterministically_from_code_diff(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        source = "def sum_pairs(arr):\n    total = 0\n    for i in range(len(arr)):\n        total += arr[i + 1]\n    return total\n"
+        fixed = "def sum_pairs(arr):\n    total = 0\n    for i in range(len(arr)):\n        total += arr[i]\n    return total\n"
+        client.post.return_value = FakeResponse(
+            json.dumps(
+                {
+                    "steps": [
+                        "Hàm sum_pairs tại dòng 4 truy cập phần tử kế tiếp gây lỗi chỉ số.",
+                        "Vòng lặp chạy tới phần tử cuối nhưng cộng thêm một vào chỉ số truy cập.",
+                        "Hướng sửa",
+                        "Chạy lại thử với danh sách rỗng để kiểm tra kết quả.",
+                    ],
+                    "suggested_code": fixed,
+                }
+            )
+        )
+        short_violation = "Bước 3 trong steps quá ngắn hoặc rỗng (tối thiểu 20 ký tự); mỗi bước phải chứa 1–2 câu trả lời đầy đủ."
+
+        def validator(draft):
+            return [short_violation] if draft.steps[2] == "Hướng sửa" else []
+
+        input_data = json.dumps(
+            {
+                "request_context_untrusted": {
+                    "code_snippet": source,
+                    "line_offset": 1,
+                }
+            },
+            ensure_ascii=False,
+        )
+        with patch.dict(
+            os.environ,
+            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                input_data,
+                "instructions",
+                step_count=4,
+                allow_code=True,
+                output_validator=validator,
+                max_attempts=1,
+                defer_validation_retry=True,
+            )
+
+        client.post.assert_awaited_once()
+        self.assertEqual(
+            result.steps[2],
+            "Thay đổi dòng 4 từ total += arr[i + 1] thành total += arr[i] để khắc phục lỗi đã nêu.",
+        )
+        self.assertEqual(result.steps[0], "Hàm sum_pairs tại dòng 4 truy cập phần tử kế tiếp gây lỗi chỉ số.")
+        self.assertEqual(result.suggested_code, fixed)
 
     async def test_sends_structured_request_to_openai_compatible_cloud_llm(self):
         client = AsyncMock()

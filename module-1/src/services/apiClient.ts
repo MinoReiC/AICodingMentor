@@ -24,10 +24,45 @@ export interface MentorClientConfig {
   clientId?: string;
 }
 
-export const DEFAULT_ANALYZE_TIMEOUT_MS = 105_000;
+export const DEFAULT_ANALYZE_TIMEOUT_MS = 190_000;
 export const HEALTH_TIMEOUT_MS = 5_000;
-export const MAX_PAYLOAD_BYTES = 102_400;
-export const DEFAULT_MAX_CODE_LINES = 300;
+export const MAX_PAYLOAD_BYTES = 512 * 1024;
+export const DEFAULT_MAX_CODE_LINES = 2000;
+export const MAX_SELECTION_LINES = 300;
+
+export function getEffectiveLineLimit(
+  scopeMode: string | undefined,
+  maxCodeLines: number
+): number {
+  return scopeMode === 'SELECTION' ? Math.min(MAX_SELECTION_LINES, maxCodeLines) : maxCodeLines;
+}
+
+export function checkCodeLineLimit(
+  code: string,
+  scopeMode: string | undefined,
+  maxCodeLines: number
+): string | null {
+  const lineCount = code ? code.split(/\r?\n/).length : 0;
+  const limit = getEffectiveLineLimit(scopeMode, maxCodeLines);
+  if (lineCount <= limit) {
+    return null;
+  }
+  if (scopeMode === 'SELECTION') {
+    return (
+      `Đoạn code đang chọn có ${lineCount.toLocaleString('en-US')} dòng, vượt quá giới hạn ` +
+      `${limit.toLocaleString('en-US')} dòng cho vùng chọn (SELECTION). Vui lòng bôi đen đoạn ngắn hơn ` +
+      'hoặc bỏ bôi đen để gửi toàn bộ file.'
+    );
+  }
+  return (
+    `File đang mở có ${lineCount.toLocaleString('en-US')} dòng, vượt quá giới hạn ` +
+    `${limit.toLocaleString('en-US')} dòng. Vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) rồi gửi lại.`
+  );
+}
+
+export function describePayloadLimit(): string {
+  return `${Math.round(MAX_PAYLOAD_BYTES / 1024)} KB (${MAX_PAYLOAD_BYTES.toLocaleString('en-US')} bytes)`;
+}
 
 export type ApiErrorCode =
   | 'ABORTED'
@@ -219,10 +254,14 @@ export class MentorApiClient {
     signal?: AbortSignal
   ): Promise<DebugAnalyzeResponse> {
     const maxLines = this.getMaxCodeLines();
-    const lineCount = request.code ? request.code.split(/\r?\n/).length : 0;
-    if (lineCount > maxLines) {
+    const lineLimitMessage = checkCodeLineLimit(
+      request.code,
+      request.file_context?.scope_mode,
+      maxLines
+    );
+    if (lineLimitMessage) {
       throw new ApiClientError(
-        `Đoạn code có ${lineCount.toLocaleString('en-US')} dòng, vượt quá giới hạn ${maxLines.toLocaleString('en-US')} dòng. Vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) rồi gửi lại.`,
+        lineLimitMessage,
         'PAYLOAD_TOO_LARGE',
         413,
         'PAYLOAD_TOO_LARGE',
@@ -234,7 +273,8 @@ export class MentorApiClient {
     const payloadBytes = Buffer.byteLength(serializedPayload, 'utf8');
     if (payloadBytes > MAX_PAYLOAD_BYTES) {
       throw new ApiClientError(
-        `Dung lượng gói tin (${payloadBytes.toLocaleString('en-US')} bytes) vượt quá giới hạn 100 KB (102,400 bytes). Vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) rồi gửi lại.`,
+        `Dung lượng gói tin (${payloadBytes.toLocaleString('en-US')} bytes) vượt quá giới hạn ${describePayloadLimit()}. ` +
+          'Vui lòng bôi đen riêng hàm hoặc đoạn code chứa lỗi (SELECTION) rồi gửi lại.',
         'PAYLOAD_TOO_LARGE',
         413,
         'PAYLOAD_TOO_LARGE',

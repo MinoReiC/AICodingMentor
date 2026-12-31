@@ -2,15 +2,14 @@ from app.schemas import DiagnosticItem, FileContext
 from app.services.parser import extract_code_window, parse_error_context
 
 
-def test_extract_code_window_centers_on_absolute_error_line():
+def test_extract_code_window_forwards_full_code_with_start_line_offset():
     code = "\n".join(f"line {number}" for number in range(1, 51))
     context = FileContext(relative_path="src/main.py", start_line=100, end_line=149)
 
     snippet, line_offset = extract_code_window(code, context, error_line=125)
 
-    assert line_offset == 105
-    assert snippet.splitlines()[0] == "line 6"
-    assert snippet.splitlines()[-1] == "line 46"
+    assert line_offset == 100
+    assert snippet == code
 
 
 def test_out_of_range_error_line_keeps_full_snippet():
